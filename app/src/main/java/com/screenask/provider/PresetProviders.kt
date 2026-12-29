@@ -56,10 +56,10 @@ object PresetProviders {
             name = "DeepSeek",
             protocol = ApiProtocol.OPENAI_COMPATIBLE,
             baseUrl = "https://api.deepseek.com/v1",
-            hint = "纯文本推理模型为主（支持思考流折叠展示）",
+            hint = "官方 V4.1-Flash 的 API 模型 ID 为 deepseek-flash（原生支持看图 + 思考模式）",
             suggestedModels = listOf(
-                PresetModelSpec("DeepSeek Chat", "deepseek-chat", false),
-                PresetModelSpec("DeepSeek Reasoner (R1)", "deepseek-reasoner", false)
+                PresetModelSpec("DeepSeek V4.1 Flash（看图）", "deepseek-flash", true),
+                PresetModelSpec("DeepSeek V4 Pro（纯文本）", "deepseek-v4-pro", false)
             )
         ),
         ProviderPreset(
@@ -76,10 +76,11 @@ object PresetProviders {
             name = "智谱 GLM",
             protocol = ApiProtocol.OPENAI_COMPATIBLE,
             baseUrl = "https://open.bigmodel.cn/api/paas/v4",
-            hint = "GLM-4V 视觉系列支持拍照解题",
+            hint = "GLM-4.6V-Flash / GLM-4V-Flash 支持免费拍照解题",
             suggestedModels = listOf(
-                PresetModelSpec("GLM-4V-Plus", "glm-4v-plus", true),
-                PresetModelSpec("GLM-4V-Flash", "glm-4v-flash", true)
+                PresetModelSpec("GLM-4.6V-Flash（免费）", "glm-4.6v-flash", true),
+                PresetModelSpec("GLM-4V-Flash（免费）", "glm-4v-flash", true),
+                PresetModelSpec("GLM-4V-Plus", "glm-4v-plus", true)
             )
         ),
         ProviderPreset(

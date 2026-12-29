@@ -96,13 +96,14 @@ object VisionModelHeuristics {
     private val visionKeywords = listOf(
         "vision", "-vl", "_vl", "vl-", "gpt-4o", "gpt-4.1", "gpt-5",
         "o1", "o3", "o4", "gemini", "claude-3", "claude-4",
-        "glm-4v", "glm-4.5v", "pixtral", "llava", "gemma-3",
-        "qvq", "qwen2.5-vl", "qwen2-vl", "qwen-vl", "internvl", "minicpm-v"
+        "deepseek-flash", "deepseek-v4-flash", "deepseek-v4.1-flash",
+        "glm-4v", "glm-4.5v", "glm-4.6v", "glm-5", "pixtral", "llava", "gemma-3",
+        "qvq", "qwen3-vl", "qwen2.5-vl", "qwen2-vl", "qwen-vl", "internvl", "minicpm-v"
     )
 
     private val nonVisionKeywords = listOf(
         "embedding", "embed", "tts", "whisper", "dall-e", "imagen",
-        "moderation", "aqa", "bison", "gecko", "deepseek-chat", "deepseek-reasoner"
+        "moderation", "aqa", "bison", "gecko", "deepseek-chat", "deepseek-reasoner", "deepseek-v4-pro"
     )
 
     fun guessSupportsVision(modelId: String): Boolean {

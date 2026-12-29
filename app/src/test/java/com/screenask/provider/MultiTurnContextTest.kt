@@ -109,4 +109,12 @@ class MultiTurnContextTest {
         assertTrue(ScreenAskDatabase.CREATE_CHAT_TURNS_SQL.contains("ON DELETE CASCADE"))
         assertTrue(ScreenAskDatabase.CREATE_CHAT_TURNS_INDEX_SQL.contains("index_chat_turns_sessionId"))
     }
+
+    @Test
+    fun `视觉模型识别规则正确识别 deepseek-flash 与 glm-4_6v-flash`() {
+        assertTrue(VisionModelHeuristics.guessSupportsVision("deepseek-flash"))
+        assertTrue(VisionModelHeuristics.guessSupportsVision("glm-4.6v-flash"))
+        assertTrue(VisionModelHeuristics.guessSupportsVision("gemini-2.5-flash"))
+        assertEquals(false, VisionModelHeuristics.guessSupportsVision("deepseek-v4-pro"))
+    }
 }

@@ -133,32 +133,15 @@ fun ProvidersScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    Button(
+                        onClick = {
+                            editingProvider = null
+                            initialPresetForNew = PresetProviders.all.first()
+                            showProviderEditor = true
+                        }
                     ) {
-                        Button(onClick = {
-                            editingProvider = null
-                            initialPresetForNew = PresetProviders.all.first {
-                                it.protocol == ApiProtocol.GEMINI_NATIVE
-                            }
-                            showProviderEditor = true
-                        }) {
-                            Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Text(" 添加 Google Gemini（原生）")
-                        }
-                        OutlinedButton(onClick = {
-                            editingProvider = null
-                            initialPresetForNew = PresetProviders.all.first {
-                                it.protocol == ApiProtocol.OPENAI_COMPATIBLE
-                            }
-                            showProviderEditor = true
-                        }) {
-                            Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Text(" 添加 OpenAI 兼容供应商")
-                        }
+                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Text(" 添加模型供应商")
                     }
                 }
             }
@@ -712,6 +695,7 @@ private fun ModelEditorDialog(
     onSave: (ModelEntity) -> Unit
 ) {
     var displayName by remember { mutableStateOf(existing?.displayName.orEmpty()) }
+    var displayNameEditedManually by remember { mutableStateOf(existing != null) }
     var modelId by remember { mutableStateOf(existing?.modelId.orEmpty()) }
     var supportsVision by remember { mutableStateOf(existing?.supportsVision ?: true) }
     var temperatureStr by remember { mutableStateOf(existing?.temperature?.toString().orEmpty()) }
@@ -732,18 +716,21 @@ private fun ModelEditorDialog(
                     value = modelId,
                     onValueChange = {
                         modelId = it
-                        if (displayName.isBlank()) {
+                        if (!displayNameEditedManually) {
                             displayName = it
                         }
                     },
                     label = { Text("模型 ID（必填）") },
-                    placeholder = { Text("如 gemini-2.5-flash / gpt-4o / qwen-vl-max") },
+                    placeholder = { Text("如 deepseek-flash / glm-4.6v-flash / gemini-2.5-flash") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
                 OutlinedTextField(
                     value = displayName,
-                    onValueChange = { displayName = it },
+                    onValueChange = {
+                        displayName = it
+                        displayNameEditedManually = it.isNotBlank()
+                    },
                     label = { Text("显示名称") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()

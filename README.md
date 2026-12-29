@@ -115,21 +115,22 @@
 
 ### 方案 A：国内免 VPN 直连 + 免费看图（最推荐新手）— 智谱 AI
 1. 打开 [智谱 BigModel 开放平台](https://bigmodel.cn/usercenter/proj-mgmt/apikeys)，手机号登录并在左侧 **「API Key」** 页面新建并复制密钥（免费视觉模型无需充值即可直接使用）；
-2. 在笔问「模型」页点 **「+ 添加 OpenAI 兼容供应商」** → 顶部横滑一键套用 **「智谱 GLM」** 模板（Base URL 已填好 `https://open.bigmodel.cn/api/paas/v4`）；
+2. 在笔问「模型」页点 **「+ 添加模型供应商」** → 顶部横滑一键套用 **「智谱 GLM」** 模板（Base URL 已填好 `https://open.bigmodel.cn/api/paas/v4`）；
 3. 粘贴 API Key 保存；
-4. 在模型列表里选用免费视觉模型 **`GLM-4V-Flash`**（也可点「+ 添加模型」手动加入免费模型 `glm-4.6v-flash`，开启 **👁️ 视觉模型** 开关）→ 点 **「测速」** 看到 `✅ xxx ms` 即配置成功！
+4. 直接选用预置的免费视觉模型 **`GLM-4.6V-Flash`** 或 **`GLM-4V-Flash`** → 点 **「测速」** 看到 `✅ xxx ms` 即配置成功！
 
-### 方案 B：国内免 VPN 直连高精数学解题 — 通义千问（阿里云百炼） / 硅基流动
-- **通义千问**：前往 [阿里云百炼控制台](https://bailian.console.aliyun.com/) 创建 API Key → 在笔问套用 **「通义千问（DashScope）」** 模板粘贴 Key → 选用 `qwen-vl-max-latest` 或点 **「一键拉取模型」** 勾选最新视觉模型。
+### 方案 B：国内免 VPN 直连高精看图解题 — DeepSeek / 通义千问 / 硅基流动
+- **DeepSeek（原生看图 + 思考）**：在笔问点 **「+ 添加模型供应商」** → 套用 **「DeepSeek」** 模板填入 Key；官方 **DeepSeek-V4.1-Flash** 的正式 API 模型 ID 为 **`deepseek-flash`**（已预置并开启 👁️ 视觉输入，支持原生看图与思考流）；纯文本推理旗舰为 `deepseek-v4-pro`。
+- **通义千问**：前往 [阿里云百炼控制台](https://bailian.console.aliyun.com/) 创建 API Key → 套用 **「通义千问（DashScope）」** 模板粘贴 Key → 选用 `qwen-vl-max-latest` 或点 **「一键拉取模型」** 勾选最新视觉模型。
 - **硅基流动**：前往 [硅基流动控制台](https://cloud.siliconflow.cn/) 创建 API Key → 套用 **「硅基流动」** 模板 → 选用 `Qwen2.5-VL-72B` 等视觉模型。
 
 ### 方案 C：Google Gemini 原生协议（需平板具备访问 Google 网络环境）
 1. 前往 [Google AI Studio](https://aistudio.google.com/apikey) 免费创建以 `AIza...` 开头的 API Key；
-2. 在笔问「模型」页点 **「+ 添加 Google Gemini（原生）」** → 粘贴 Key 保存（默认预填 `gemini-2.5-flash` / `gemini-2.5-pro`，也可点「一键拉取模型」）；
+2. 在笔问「模型」页点 **「+ 添加模型供应商」** → 选用 **「Google Gemini（原生）」** 模板 → 粘贴 Key 保存（默认预填 `gemini-2.5-flash` / `gemini-2.5-pro`，也可点「一键拉取模型」）；
 3. 确保平板已开启 VPN（未在代理分流中绕过「笔问」），或在笔问首页 **「可选 HTTP 代理」** 中填写本地代理端口（如 `127.0.0.1:7890`）；
 4. 建议根据需求点击卡片底部的速度胶囊切换 **`⚡极速`**（1–2 秒直出）、**`🧠轻量`**（默认，带实时思考流）或 **`🔬深度`**。
 
-> **关于纯文本模型（如 DeepSeek R1）**：DeepSeek 官方 API 接口本身不支持图片输入。笔问为保持安装体积轻量未内置离线 OCR，拍照圈题请优先选择模型名称前带 **👁️** 图标的视觉模型；带 **📄** 图标的纯文本模型适合在新建空白卡片中直接打字追问或推导。
+> **关于纯文本模型（如 `deepseek-v4-pro`）**：纯文本接口本身不支持图片输入。笔问为保持安装体积轻量未内置离线 OCR，拍照圈题请优先选择模型名称前带 **👁️** 图标的视觉模型（如 `deepseek-flash`、`glm-4.6v-flash`、`qwen-vl-max-latest`、`gemini-2.5-flash`）；带 **📄** 图标的纯文本模型适合在新建空白卡片中直接打字追问或推导。
 
 ---
 
