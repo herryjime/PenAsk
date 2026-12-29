@@ -77,14 +77,14 @@
 - 无需 Root
 
 ### 安装步骤
-1. 前往本仓库右侧的 **[Releases](../../releases)** 页面，下载最新版本安装包（如 `PenAsk-v1.0.0.apk`）；
+1. 前往本仓库右侧的 **[Releases](../../releases)** 页面，下载最新版本安装包（如 `PenAsk-v1.0.1.apk`）；
 2. 将 APK 传输到你的安卓平板或手机（或在平板浏览器中直接下载）；
-3. 在文件管理中点击 `PenAsk-v1.0.0.apk` 进行安装：
+3. 在文件管理中点击 `PenAsk-v1.0.1.apk` 进行安装：
    - 若系统提示「禁止安装未知来源应用」，点击「设置」允许当前文件管理器/浏览器安装应用即可；
    - 若国产系统弹出安全扫描提醒，选择「了解风险，继续安装」（本软件完全开源、无广告无统计，也可自行下载源码编译校验）；
 4. 安装完成后桌面会出现 **暗夜笔尖光环** 图标，名称为 **「笔问」**。
 
-> **升级提示**：后续更新版本保持包名 `com.screenask` 不变，直接覆盖安装即可，已配置的 API Key 与全部历史卡片会自动通过 Room 无损迁移完整保留。
+> **升级提示**：所有正式 Release 安装包使用固定签名证书与相同包名 `com.screenask`，后续新版本直接覆盖安装即可，已配置的 API Key 与全部历史卡片会自动通过 Room 无损迁移完整保留。（注：若设备此前安装过早期 Debug 测试包，首次切换到正式签名版需先卸载旧测试包一次。）
 
 ---
 
@@ -183,6 +183,39 @@ cd PenAsk
 # 编译可安装 Debug APK（产物路径：app/build/outputs/apk/debug/app-debug.apk）
 ./gradlew assembleDebug
 ```
+
+### 自动构建正式签名 APK（GitHub Actions）
+仓库已配置 [`.github/workflows/release.yml`](.github/workflows/release.yml)，开启 R8 代码混淆与资源瘦身，自动运行单元测试、使用固定证书签名并把安装包与 SHA-256 校验文件发布到 GitHub Releases。
+
+1. **生成一次永久签名证书（仅首次需要，务必本地妥善备份，切勿提交到仓库）**：
+   ```bash
+   # 生成 PKCS12 签名证书（有效期约 27 年）
+   keytool -genkeypair -v \
+     -keystore penask-release.jks \
+     -storetype PKCS12 \
+     -keyalg RSA \
+     -keysize 2048 \
+     -validity 10000 \
+     -alias penask
+
+   # 转为单行 Base64（macOS 自动复制到剪贴板；Linux 可将 pbcopy 改为 xclip 或直接输出）
+   base64 -i penask-release.jks | tr -d '\n' | pbcopy
+   ```
+2. **在 GitHub 仓库配置 4 个 Secrets**（路径：**Settings → Secrets and variables → Actions → New repository secret**）：
+   | Secret 名称 | 填写内容 |
+   | :--- | :--- |
+   | `KEYSTORE_BASE64` | 上一步生成的 `penask-release.jks` Base64 字符串 |
+   | `KEYSTORE_PASSWORD` | 生成证书时设置的密钥库口令（Store Password） |
+   | `KEY_ALIAS` | 证书别名（上面命令中为 `penask`） |
+   | `KEY_PASSWORD` | 密钥口令（PKCS12 默认与 `KEYSTORE_PASSWORD` 相同） |
+3. **触发自动构建与发版（二选一）**：
+   - **网页一键发版**：进入仓库 **Actions → Release APK → Run workflow**，版本号可留空（自动读取 `app/build.gradle.kts` 中的 `versionName`）或手动填 `v1.0.1`；
+   - **Git Tag 发版**：升级 `app/build.gradle.kts` 的 `versionCode` / `versionName` 后推送标签：
+     ```bash
+     git tag v1.0.2
+     git push origin v1.0.2
+     ```
+4. **本地编译正式签名版（可选）**：在仓库根目录新建已被 `.gitignore` 忽略的 `keystore.properties`（包含 `storeFile`、`storePassword`、`keyAlias`、`keyPassword`），运行 `./gradlew assembleRelease` 即可。
 
 ---
 

@@ -1,3 +1,6 @@
+import java.io.FileInputStream
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
@@ -5,6 +8,29 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
     alias(libs.plugins.ksp)
 }
+
+// 优先从环境变量读取正式签名参数（供 GitHub Actions 使用），其次兼容本地未提交的 keystore.properties
+val localKeystoreProps = Properties().apply {
+    val propFile = rootProject.file("keystore.properties")
+    if (propFile.isFile) {
+        FileInputStream(propFile).use { load(it) }
+    }
+}
+
+fun signingProp(envKey: String, propKey: String): String {
+    return System.getenv(envKey)?.takeIf { it.isNotBlank() }
+        ?: localKeystoreProps.getProperty(propKey)?.takeIf { it.isNotBlank() }
+        ?: ""
+}
+
+val releaseKeystorePath = signingProp("RELEASE_KEYSTORE_PATH", "storeFile")
+val releaseStorePassword = signingProp("RELEASE_STORE_PASSWORD", "storePassword")
+val releaseKeyAlias = signingProp("RELEASE_KEY_ALIAS", "keyAlias")
+val releaseKeyPassword = signingProp("RELEASE_KEY_PASSWORD", "keyPassword")
+val hasReleaseSigning = releaseKeystorePath.isNotBlank() &&
+    releaseStorePassword.isNotBlank() &&
+    releaseKeyAlias.isNotBlank() &&
+    releaseKeyPassword.isNotBlank()
 
 android {
     namespace = "com.screenask"
@@ -21,10 +47,27 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = rootProject.file(releaseKeystorePath)
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
