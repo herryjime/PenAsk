@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 轻量 Material 主题，主界面由 Jetpack Compose Material 3 接管渲染 -->
+    <style name="Theme.ScreenAsk" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+    </style>
+
+    <!-- 悬浮窗 ComposeView / 后续 WebView 使用的主题上下文，确保样式与系统控件正常解析 -->
+    <style name="Theme.ScreenAsk.Overlay" parent="android:Theme.Material.Light.NoActionBar" />
+</resources>

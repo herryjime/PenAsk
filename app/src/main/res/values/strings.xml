@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">笔问</string>
+    <string name="accessibility_service_label">笔问（PenAsk）圈题截屏服务</string>
+    <string name="accessibility_service_description">仅用于在您点击悬浮球时按需截取当前画面并弹出圈题框选层，平时不录屏、不读取界面文字。</string>
+</resources>

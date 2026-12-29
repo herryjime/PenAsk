@@ -1,0 +1,325 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=2.0" />
+  <link rel="stylesheet" href="katex.min.css" />
+  <link id="hljs-theme" rel="stylesheet" href="hljs-light.css" />
+  <link rel="stylesheet" href="render.css" />
+  <script src="markdown-it.min.js"></script>
+  <script src="katex.min.js"></script>
+  <script src="mhchem.min.js"></script>
+  <script src="highlight.min.js"></script>
+</head>
+<body>
+  <div id="app">
+    <div id="turns-container"></div>
+  </div>
+
+  <script>
+    (function () {
+      const md = window.markdownit({
+        html: false,
+        linkify: true,
+        breaks: true,
+        typographer: false,
+        highlight: function (code, lang) {
+          if (lang && window.hljs && window.hljs.getLanguage(lang)) {
+            try {
+              return window.hljs.highlight(code, { language: lang, ignoreIllegals: true }).value;
+            } catch (_) {}
+          }
+          if (window.hljs) {
+            try {
+              return window.hljs.highlightAuto(code).value;
+            } catch (_) {}
+          }
+          return '';
+        }
+      });
+
+      const defaultTableOpen = md.renderer.rules.table_open || function (tokens, idx, options, env, self) {
+        return self.renderToken(tokens, idx, options);
+      };
+      const defaultTableClose = md.renderer.rules.table_close || function (tokens, idx, options, env, self) {
+        return self.renderToken(tokens, idx, options);
+      };
+      md.renderer.rules.table_open = function (tokens, idx, options, env, self) {
+        return '<div class="table-wrap">' + defaultTableOpen(tokens, idx, options, env, self);
+      };
+      md.renderer.rules.table_close = function (tokens, idx, options, env, self) {
+        return defaultTableClose(tokens, idx, options, env, self) + '</div>';
+      };
+
+      function decodeUtf8Base64(b64) {
+        if (!b64) return '';
+        try {
+          const binary = atob(b64);
+          const bytes = new Uint8Array(binary.length);
+          for (let i = 0; i < binary.length; i++) {
+            bytes[i] = binary.charCodeAt(i);
+          }
+          return new TextDecoder('utf-8').decode(bytes);
+        } catch (_) {
+          return '';
+        }
+      }
+
+      /**
+       * 先保护代码块，再提取数学/化学公式占位，防止 markdown-it 破坏公式中的下划线与反斜杠。
+       */
+      function renderMarkdownWithMath(rawText) {
+        if (!rawText) return '';
+
+        const codeSlots = [];
+        const mathSlots = [];
+        const makeCodeToken = (i) => 'ZZCODEPH' + i + 'ZZ';
+        const makeBlockMathToken = (i) => 'ZZMATHBLK' + i + 'ZZ';
+        const makeInlineMathToken = (i) => 'ZZMATHINL' + i + 'ZZ';
+
+        let text = rawText.replace(/```[\s\S]*?(?:```|$)/g, function (match) {
+          const idx = codeSlots.push(match) - 1;
+          return makeCodeToken(idx);
+        });
+        text = text.replace(/`[^`\n]+`/g, function (match) {
+          const idx = codeSlots.push(match) - 1;
+          return makeCodeToken(idx);
+        });
+
+        text = text.replace(/\$\$([\s\S]+?)\$\$/g, function (_, expr) {
+          const idx = mathSlots.push({ expr: expr.trim(), display: true }) - 1;
+          return '\n\n' + makeBlockMathToken(idx) + '\n\n';
+        });
+
+        text = text.replace(/\\\[([\s\S]+?)\\\]/g, function (_, expr) {
+          const idx = mathSlots.push({ expr: expr.trim(), display: true }) - 1;
+          return '\n\n' + makeBlockMathToken(idx) + '\n\n';
+        });
+
+        text = text.replace(/\\\(([\s\S]+?)\\\)/g, function (_, expr) {
+          const idx = mathSlots.push({ expr: expr.trim(), display: false }) - 1;
+          return makeInlineMathToken(idx);
+        });
+
+        text = text.replace(/(^|[^\\$])\$(?!\s)([^\n$]+?)(?<!\s)\$(?!\$)/g, function (_, prefix, expr) {
+          if (/^\d+(?:[.,]\d+)?$/.test(expr.trim())) {
+            return prefix + '$' + expr + '$';
+          }
+          const idx = mathSlots.push({ expr: expr.trim(), display: false }) - 1;
+          return prefix + makeInlineMathToken(idx);
+        });
+
+        text = text.replace(/ZZCODEPH(\d+)ZZ/g, function (_, idxStr) {
+          return codeSlots[Number(idxStr)] || '';
+        });
+
+        let html = md.render(text);
+
+        const renderSlot = function (slot, fallback) {
+          if (!slot) return '';
+          try {
+            const rendered = window.katex.renderToString(slot.expr, {
+              displayMode: slot.display,
+              throwOnError: false,
+              strict: false,
+              trust: false
+            });
+            return slot.display
+              ? '<div class="math-block">' + rendered + '</div>'
+              : '<span class="math-inline">' + rendered + '</span>';
+          } catch (_) {
+            return fallback;
+          }
+        };
+
+        html = html.replace(/<p>\s*ZZMATHBLK(\d+)ZZ\s*<\/p>|ZZMATHBLK(\d+)ZZ/g, function (full, i1, i2) {
+          const idx = Number(i1 !== undefined ? i1 : i2);
+          return renderSlot(mathSlots[idx], full);
+        });
+        html = html.replace(/ZZMATHINL(\d+)ZZ/g, function (full, idxStr) {
+          return renderSlot(mathSlots[Number(idxStr)], full);
+        });
+
+        return html;
+      }
+
+      const container = document.getElementById('turns-container');
+      const userToggledMap = new Map();
+      let lastRenderedCount = 0;
+      let pendingPayload = null;
+      let rafScheduled = false;
+
+      function createTurnDom(key) {
+        const block = document.createElement('div');
+        block.className = 'turn-block';
+        block.dataset.turnKey = key;
+
+        const userRow = document.createElement('div');
+        userRow.className = 'turn-user-row';
+        const userBubble = document.createElement('div');
+        userBubble.className = 'turn-user-bubble';
+        userRow.appendChild(userBubble);
+
+        const meta = document.createElement('div');
+        meta.className = 'turn-meta';
+
+        const reasoningBox = document.createElement('details');
+        reasoningBox.className = 'reasoning-box';
+        reasoningBox.style.display = 'none';
+        const summary = document.createElement('summary');
+        const reasoningBody = document.createElement('div');
+        reasoningBody.className = 'reasoning-body markdown-body';
+        reasoningBox.appendChild(summary);
+        reasoningBox.appendChild(reasoningBody);
+        reasoningBox.addEventListener('toggle', function () {
+          userToggledMap.set(key, reasoningBox.open);
+        });
+
+        const answerBody = document.createElement('div');
+        answerBody.className = 'markdown-body';
+
+        block.appendChild(userRow);
+        block.appendChild(meta);
+        block.appendChild(reasoningBox);
+        block.appendChild(answerBody);
+        return block;
+      }
+
+      function flushRender() {
+        rafScheduled = false;
+        if (!pendingPayload) return;
+        const { turns, isStreaming } = pendingPayload;
+        pendingPayload = null;
+
+        const doc = document.documentElement;
+        const nearBottom = (doc.scrollHeight - (window.scrollY + window.innerHeight)) < 110;
+        const addedNewTurn = turns.length > lastRenderedCount;
+
+        // 移除多余 DOM 节点（例如切换到更短的历史对话或新建卡片）
+        while (container.children.length > turns.length) {
+          container.removeChild(container.lastChild);
+        }
+
+        for (let i = 0; i < turns.length; i++) {
+          const turn = turns[i];
+          const key = String(turn.key || i);
+          const isTurnStreaming = isStreaming && (i === turns.length - 1);
+          const sig = [
+            key,
+            turn.userPrompt || '',
+            turn.modelName || '',
+            turn.reasoning || '',
+            turn.answer || '',
+            isTurnStreaming ? '1' : '0'
+          ].join('\u0001');
+
+          let block = container.children[i];
+          if (!block || block.dataset.turnKey !== key) {
+            const newBlock = createTurnDom(key);
+            if (block) {
+              container.replaceChild(newBlock, block);
+            } else {
+              container.appendChild(newBlock);
+            }
+            block = newBlock;
+          }
+
+          // 增量差分：历史已完成轮次内容无变化时跳过重绘，保留公式滚动与折叠态
+          if (block.dataset.sig === sig) {
+            continue;
+          }
+          block.dataset.sig = sig;
+
+          const userRow = block.children[0];
+          const userBubble = userRow.children[0];
+          const meta = block.children[1];
+          const reasoningBox = block.children[2];
+          const summary = reasoningBox.children[0];
+          const reasoningBody = reasoningBox.children[1];
+          const answerBody = block.children[3];
+
+          if (turn.userPrompt && turn.userPrompt.trim().length > 0) {
+            userRow.style.display = 'flex';
+            userBubble.textContent = turn.userPrompt;
+          } else {
+            userRow.style.display = 'none';
+          }
+
+          if (turn.modelName && turn.modelName.trim().length > 0) {
+            meta.style.display = 'block';
+            meta.textContent = '第 ' + (i + 1) + ' 轮 · ' + turn.modelName;
+          } else {
+            meta.style.display = 'none';
+          }
+
+          const hasReasoning = !!(turn.reasoning && turn.reasoning.trim().length > 0);
+          const hasAnswer = !!(turn.answer && turn.answer.length > 0);
+
+          if (hasReasoning) {
+            reasoningBox.style.display = 'block';
+            summary.textContent = isTurnStreaming && !hasAnswer
+              ? '正在深度思考中…（点击展开/收起）'
+              : '思考过程（点击展开/收起）';
+            if (!userToggledMap.has(key)) {
+              reasoningBox.open = isTurnStreaming && !hasAnswer;
+            }
+            reasoningBody.innerHTML = renderMarkdownWithMath(turn.reasoning);
+          } else {
+            reasoningBox.style.display = 'none';
+            reasoningBody.innerHTML = '';
+          }
+
+          const renderedHtml = renderMarkdownWithMath(turn.answer || '');
+          answerBody.innerHTML = isTurnStreaming
+            ? renderedHtml + '<span class="streaming-cursor"></span>'
+            : renderedHtml;
+        }
+
+        lastRenderedCount = turns.length;
+
+        if (addedNewTurn || (isStreaming && nearBottom)) {
+          window.scrollTo(0, doc.scrollHeight);
+        }
+      }
+
+      window.ScreenAskRenderer = {
+        setTheme: function (isDark) {
+          document.body.classList.toggle('dark', !!isDark);
+          const link = document.getElementById('hljs-theme');
+          if (link) {
+            link.href = isDark ? 'hljs-dark.css' : 'hljs-light.css';
+          }
+        },
+        setFontSize: function (px) {
+          if (px >= 12 && px <= 24) {
+            document.documentElement.style.fontSize = px + 'px';
+            document.body.style.fontSize = px + 'px';
+          }
+        },
+        updateConversation: function (turnsJsonB64, isStreaming) {
+          try {
+            const raw = decodeUtf8Base64(turnsJsonB64);
+            const parsed = raw ? JSON.parse(raw) : [];
+            pendingPayload = {
+              turns: Array.isArray(parsed) ? parsed : [],
+              isStreaming: !!isStreaming
+            };
+          } catch (_) {
+            pendingPayload = { turns: [], isStreaming: false };
+          }
+          if (!rafScheduled) {
+            rafScheduled = true;
+            requestAnimationFrame(flushRender);
+          }
+        },
+        clear: function () {
+          pendingPayload = null;
+          lastRenderedCount = 0;
+          userToggledMap.clear();
+          container.innerHTML = '';
+        }
+      };
+    })();
+  </script>
+</body>
+</html>
