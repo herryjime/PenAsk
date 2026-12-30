@@ -231,7 +231,7 @@ app/src/main/
 │       └── network_security_config.xml # 支持局域网 Ollama/LM Studio 明文 HTTP
 └── java/com/screenask/
     ├── service/                    # ScreenAskAccessibilityService、OverlaySessionCoordinator
-    ├── overlay/                    # OverlayWindowHost、FloatingBallController、CropOverlayView、AskPopupWindow
+    ├── overlay/                    # FloatingBallController、CropOverlayView、AskPopupWindow（及 Host/Controller/Content/History/Overlays/Policies 子模块）
     ├── capture/                    # ScreenshotCapturer、BitmapCropper、ImageCompressor、OcrEngine
     ├── provider/                   # LlmProvider、SseParser、OpenAiCompatibleProvider、GeminiProvider、MultiTurnContextBuilder
     ├── data/                       # CryptoKeyStore（AES-GCM）、Room 2.7（Provider/ChatHistory）、HistoryRepository、SettingsDataStore

@@ -148,6 +148,8 @@
       let lastRenderedCount = 0;
       let pendingPayload = null;
       let rafScheduled = false;
+      let throttleTimerId = null;
+      let lastFlushTimeMs = 0;
 
       function createTurnDom(key) {
         const block = document.createElement('div');
@@ -185,11 +187,51 @@
         return block;
       }
 
+      function computeStreamingThrottleMs(payload) {
+        if (!payload || !payload.isStreaming) return 0;
+        const turns = payload.turns;
+        if (!turns || turns.length === 0) return 0;
+        const last = turns[turns.length - 1];
+        const totalChars = ((last.reasoning && last.reasoning.length) || 0) +
+          ((last.answer && last.answer.length) || 0);
+        if (totalChars >= 2000) return 180;
+        if (totalChars >= 600) return 90;
+        return 0;
+      }
+
+      function scheduleFlush() {
+        if (!pendingPayload) return;
+        const minInterval = computeStreamingThrottleMs(pendingPayload);
+        const now = (window.performance && performance.now) ? performance.now() : Date.now();
+        const elapsed = lastFlushTimeMs > 0 ? Math.max(0, now - lastFlushTimeMs) : minInterval;
+
+        if (minInterval === 0 || elapsed >= minInterval) {
+          if (throttleTimerId !== null) {
+            clearTimeout(throttleTimerId);
+            throttleTimerId = null;
+          }
+          if (!rafScheduled) {
+            rafScheduled = true;
+            requestAnimationFrame(flushRender);
+          }
+        } else if (throttleTimerId === null) {
+          const delayMs = Math.max(16, Math.ceil(minInterval - elapsed));
+          throttleTimerId = setTimeout(function () {
+            throttleTimerId = null;
+            if (!rafScheduled && pendingPayload) {
+              rafScheduled = true;
+              requestAnimationFrame(flushRender);
+            }
+          }, delayMs);
+        }
+      }
+
       function flushRender() {
         rafScheduled = false;
         if (!pendingPayload) return;
         const { turns, isStreaming } = pendingPayload;
         pendingPayload = null;
+        lastFlushTimeMs = (window.performance && performance.now) ? performance.now() : Date.now();
 
         const doc = document.documentElement;
         const nearBottom = (doc.scrollHeight - (window.scrollY + window.innerHeight)) < 110;
@@ -252,8 +294,10 @@
             meta.style.display = 'none';
           }
 
-          const hasReasoning = !!(turn.reasoning && turn.reasoning.trim().length > 0);
-          const hasAnswer = !!(turn.answer && turn.answer.length > 0);
+          const reasoningRaw = turn.reasoning || '';
+          const answerRaw = turn.answer || '';
+          const hasReasoning = reasoningRaw.trim().length > 0;
+          const hasAnswer = answerRaw.length > 0;
 
           if (hasReasoning) {
             reasoningBox.style.display = 'block';
@@ -263,16 +307,27 @@
             if (!userToggledMap.has(key)) {
               reasoningBox.open = isTurnStreaming && !hasAnswer;
             }
-            reasoningBody.innerHTML = renderMarkdownWithMath(turn.reasoning);
+            // 思考区独立差分：正文流式输出期间不再反复重排已完成的思考过程公式
+            if (block.dataset.reasoningSig !== reasoningRaw) {
+              block.dataset.reasoningSig = reasoningRaw;
+              reasoningBody.innerHTML = renderMarkdownWithMath(reasoningRaw);
+            }
           } else {
             reasoningBox.style.display = 'none';
-            reasoningBody.innerHTML = '';
+            if (block.dataset.reasoningSig) {
+              block.dataset.reasoningSig = '';
+              reasoningBody.innerHTML = '';
+            }
           }
 
-          const renderedHtml = renderMarkdownWithMath(turn.answer || '');
-          answerBody.innerHTML = isTurnStreaming
-            ? renderedHtml + '<span class="streaming-cursor"></span>'
-            : renderedHtml;
+          const answerSig = answerRaw + '\u0001' + (isTurnStreaming ? '1' : '0');
+          if (block.dataset.answerSig !== answerSig) {
+            block.dataset.answerSig = answerSig;
+            const renderedHtml = renderMarkdownWithMath(answerRaw);
+            answerBody.innerHTML = isTurnStreaming
+              ? renderedHtml + '<span class="streaming-cursor"></span>'
+              : renderedHtml;
+          }
         }
 
         lastRenderedCount = turns.length;
@@ -307,13 +362,15 @@
           } catch (_) {
             pendingPayload = { turns: [], isStreaming: false };
           }
-          if (!rafScheduled) {
-            rafScheduled = true;
-            requestAnimationFrame(flushRender);
-          }
+          scheduleFlush();
         },
         clear: function () {
           pendingPayload = null;
+          if (throttleTimerId !== null) {
+            clearTimeout(throttleTimerId);
+            throttleTimerId = null;
+          }
+          lastFlushTimeMs = 0;
           lastRenderedCount = 0;
           userToggledMap.clear();
           container.innerHTML = '';

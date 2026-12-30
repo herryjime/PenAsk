@@ -15,11 +15,14 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
 import com.screenask.ScreenAskApp
 import com.screenask.overlay.OverlayWindowHelper
+import com.screenask.overlay.StreamRenderThrottlePolicy
+import kotlinx.coroutines.delay
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -37,12 +40,19 @@ data class ConversationTurnUi(
     val modelName: String = ""
 )
 
+private data class RenderPushSnapshot(
+    val turns: List<ConversationTurnUi>,
+    val isStreaming: Boolean,
+    val darkTheme: Boolean,
+    val fontSizePx: Int
+)
+
 /**
  * 本地离线多轮 Markdown + KaTeX 数学/化学公式 + highlight.js 代码高亮渲染组件：
  * - 在创建任何 WebView 实例前强制调用 WebView.enableSlowWholeDocumentDraw()；
  * - 使用 ContextThemeWrapper 包装 Service 上下文；
  * - 严格开启 blockNetworkLoads = true 纯离线加载；
- * - 多轮问答整组以 JSON -> UTF-8 Base64 传入，render.html 内部按轮次差分更新，历史轮次不闪动。
+ * - 多轮问答整组以 JSON -> UTF-8 Base64 传入，并结合去重 + 长回答自适应节流，避免流式期间高频触发 KaTeX 重排。
  */
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
@@ -56,31 +66,62 @@ fun MarkdownWebView(
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var pageReady by remember { mutableStateOf(false) }
 
-    fun pushStateToJs(webView: WebView) {
-        val json = Json.encodeToString(turns)
+    val latestSnapshot by rememberUpdatedState(
+        RenderPushSnapshot(
+            turns = turns,
+            isStreaming = isStreaming,
+            darkTheme = darkTheme,
+            fontSizePx = fontSizePx
+        )
+    )
+    val lastPushedRef = remember { arrayOfNulls<RenderPushSnapshot>(1) }
+    val throttlePolicy = remember { StreamRenderThrottlePolicy() }
+
+    fun pushSnapshotToJs(webView: WebView, snapshot: RenderPushSnapshot) {
+        if (lastPushedRef[0] == snapshot) return
+        lastPushedRef[0] = snapshot
+        val json = Json.encodeToString(snapshot.turns)
         val b64 = encodeUtf8Base64(json)
         val js = buildString {
             append("if(window.ScreenAskRenderer){")
-            append("window.ScreenAskRenderer.setTheme(").append(darkTheme).append(");")
-            append("window.ScreenAskRenderer.setFontSize(").append(fontSizePx).append(");")
+            append("window.ScreenAskRenderer.setTheme(").append(snapshot.darkTheme).append(");")
+            append("window.ScreenAskRenderer.setFontSize(").append(snapshot.fontSizePx).append(");")
             append("window.ScreenAskRenderer.updateConversation('")
             append(b64)
             append("',")
-            append(isStreaming)
+            append(snapshot.isStreaming)
             append(");}")
         }
         webView.evaluateJavascript(js, null)
+        throttlePolicy.markEmitted(android.os.SystemClock.uptimeMillis())
     }
 
     LaunchedEffect(pageReady, turns, isStreaming, darkTheme, fontSizePx) {
-        val wv = webViewRef
-        if (wv != null && pageReady) {
-            pushStateToJs(wv)
+        val wv = webViewRef ?: return@LaunchedEffect
+        if (!pageReady) return@LaunchedEffect
+        val current = latestSnapshot
+        if (lastPushedRef[0] == current) return@LaunchedEffect
+
+        if (current.isStreaming) {
+            val activeTurn = current.turns.lastOrNull()
+            val totalChars = (activeTurn?.reasoning?.length ?: 0) + (activeTurn?.answer?.length ?: 0)
+            val waitMs = throttlePolicy.remainingDelayMs(
+                nowMs = android.os.SystemClock.uptimeMillis(),
+                totalChars = totalChars
+            )
+            if (waitMs > 0L) {
+                delay(waitMs)
+            }
+        } else {
+            throttlePolicy.reset()
         }
+        pushSnapshotToJs(wv, current)
     }
 
     DisposableEffect(Unit) {
         onDispose {
+            lastPushedRef[0] = null
+            throttlePolicy.reset()
             webViewRef?.let { wv ->
                 try {
                     wv.stopLoading()
@@ -135,7 +176,8 @@ fun MarkdownWebView(
                         super.onPageFinished(view, url)
                         if (url != null && url.startsWith("file:///android_asset/web/render.html")) {
                             pageReady = true
-                            view?.let { pushStateToJs(it) }
+                            lastPushedRef[0] = null
+                            view?.let { pushSnapshotToJs(it, latestSnapshot) }
                         }
                     }
                 }

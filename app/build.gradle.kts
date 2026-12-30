@@ -41,8 +41,8 @@ android {
         // 最低 Android 11，确保支持 AccessibilityService.takeScreenshot()
         minSdk = 30
         targetSdk = 35
-        versionCode = 7
-        versionName = "1.0.2"
+        versionCode = 8
+        versionName = "1.0.3"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
