@@ -358,6 +358,8 @@ class CropOverlayController(
 
             private var activePointerId = MotionEvent.INVALID_POINTER_ID
             private var activeIsStylus = false
+            private var preStrokeHadSelection = false
+            private val preStrokeSelectionRect = RectF()
             private var anchorX = 0f
             private var anchorY = 0f
             private var lastTouchX = 0f
@@ -546,35 +548,97 @@ class CropOverlayController(
                 canvas.drawText(label, left + padH, top + padV - fm.ascent, badgeTextPaint)
             }
 
+            private fun startPointerInteraction(
+                x: Float,
+                y: Float,
+                pointerId: Int,
+                isStylus: Boolean
+            ) {
+                activePointerId = pointerId
+                activeIsStylus = isStylus
+                showStylusCrosshair = isStylus
+                pointerX = x
+                pointerY = y
+                lastTouchX = x
+                lastTouchY = y
+
+                dragMode = resolveHitMode(x, y, isStylus)
+                if (dragMode == DragMode.DRAW_NEW) {
+                    anchorX = x
+                    anchorY = y
+                    selectionRect.set(x, y, x, y)
+                    hasSelection = true
+                }
+                hideActionBar()
+                invalidate()
+            }
+
+            private fun finishActiveInteraction(isCanceled: Boolean = false) {
+                val finishedMode = dragMode
+                dragMode = DragMode.NONE
+                activePointerId = MotionEvent.INVALID_POINTER_ID
+                activeIsStylus = false
+                showStylusCrosshair = false
+
+                val isValidSelection = hasSelection &&
+                    selectionRect.width() >= minRectSizePx &&
+                    selectionRect.height() >= minRectSizePx
+
+                if (!isValidSelection) {
+                    clearSelection()
+                    hideActionBar()
+                } else if (!isCanceled && instantPopupOnRelease && finishedMode == DragMode.DRAW_NEW) {
+                    val mapped = resolveSelectedBitmapRect()
+                    if (mapped != null) {
+                        onConfirmCrop(mapped)
+                    } else {
+                        updateActionBarForSelection(selectionRect, isActivelyDragging = false)
+                    }
+                } else {
+                    updateActionBarForSelection(selectionRect, isActivelyDragging = false)
+                }
+                invalidate()
+            }
+
             @SuppressLint("ClickableViewAccessibility")
             override fun onTouchEvent(event: MotionEvent): Boolean {
                 when (event.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
-                        activePointerId = event.getPointerId(0)
-                        activeIsStylus = event.getToolType(0) == MotionEvent.TOOL_TYPE_STYLUS
-                        showStylusCrosshair = activeIsStylus
+                        // 记录手势开始前的既有选区，若手掌先触屏后由手写笔接管可无损恢复再判定落点
+                        preStrokeHadSelection = hasSelection && !selectionRect.isEmpty
+                        preStrokeSelectionRect.set(selectionRect)
+
                         val x = event.x.coerceIn(0f, width.toFloat())
                         val y = event.y.coerceIn(0f, height.toFloat())
-                        pointerX = x
-                        pointerY = y
-                        lastTouchX = x
-                        lastTouchY = y
-
-                        dragMode = resolveHitMode(x, y, activeIsStylus)
-                        if (dragMode == DragMode.DRAW_NEW) {
-                            anchorX = x
-                            anchorY = y
-                            selectionRect.set(x, y, x, y)
-                            hasSelection = true
-                        }
-                        hideActionBar()
-                        invalidate()
+                        startPointerInteraction(
+                            x = x,
+                            y = y,
+                            pointerId = event.getPointerId(0),
+                            isStylus = event.getToolType(0) == MotionEvent.TOOL_TYPE_STYLUS
+                        )
                         return true
                     }
 
                     MotionEvent.ACTION_POINTER_DOWN -> {
-                        // 手写笔防掌压误触：一旦手写笔处于激活态，忽略同时触碰屏幕的手掌/手指
+                        // 若手写笔已处于激活态，直接忽略后续碰屏的手掌/手指
                         if (activeIsStylus) return true
+
+                        // 平板手掌先碰屏场景：当新落下的触点是手写笔时，立即让手写笔接管并丢弃手掌产生的误框
+                        val idx = event.actionIndex
+                        if (event.getToolType(idx) == MotionEvent.TOOL_TYPE_STYLUS) {
+                            if (activePointerId != MotionEvent.INVALID_POINTER_ID) {
+                                hasSelection = preStrokeHadSelection
+                                selectionRect.set(preStrokeSelectionRect)
+                            }
+                            val x = event.getX(idx).coerceIn(0f, width.toFloat())
+                            val y = event.getY(idx).coerceIn(0f, height.toFloat())
+                            startPointerInteraction(
+                                x = x,
+                                y = y,
+                                pointerId = event.getPointerId(idx),
+                                isStylus = true
+                            )
+                        }
                         return true
                     }
 
@@ -635,30 +699,27 @@ class CropOverlayController(
                         return true
                     }
 
-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                        val finishedMode = dragMode
-                        dragMode = DragMode.NONE
-                        activePointerId = MotionEvent.INVALID_POINTER_ID
-                        showStylusCrosshair = false
-
-                        val isValidSelection = hasSelection &&
-                            selectionRect.width() >= minRectSizePx &&
-                            selectionRect.height() >= minRectSizePx
-
-                        if (!isValidSelection) {
-                            clearSelection()
-                            hideActionBar()
-                        } else if (instantPopupOnRelease && finishedMode == DragMode.DRAW_NEW) {
-                            val mapped = resolveSelectedBitmapRect()
-                            if (mapped != null) {
-                                onConfirmCrop(mapped)
-                            } else {
-                                updateActionBarForSelection(selectionRect, isActivelyDragging = false)
-                            }
-                        } else {
-                            updateActionBarForSelection(selectionRect, isActivelyDragging = false)
+                    MotionEvent.ACTION_POINTER_UP -> {
+                        // 手掌仍贴在屏幕上而手写笔已抬笔时，立刻结束本次框选并弹出操作条
+                        val upIdx = event.actionIndex
+                        if (event.getPointerId(upIdx) == activePointerId) {
+                            finishActiveInteraction(isCanceled = false)
                         }
-                        invalidate()
+                        return true
+                    }
+
+                    MotionEvent.ACTION_UP -> {
+                        // 若手写笔已在 ACTION_POINTER_UP 结束框选，后续手掌离屏不再干扰选区
+                        if (activePointerId != MotionEvent.INVALID_POINTER_ID) {
+                            finishActiveInteraction(isCanceled = false)
+                        }
+                        return true
+                    }
+
+                    MotionEvent.ACTION_CANCEL -> {
+                        if (activePointerId != MotionEvent.INVALID_POINTER_ID) {
+                            finishActiveInteraction(isCanceled = true)
+                        }
                         return true
                     }
                 }

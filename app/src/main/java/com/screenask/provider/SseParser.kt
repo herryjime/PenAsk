@@ -2,11 +2,12 @@ package com.screenask.provider
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -23,7 +24,7 @@ import java.net.UnknownHostException
 
 /**
  * 基于 OkHttp BufferedSource 的轻量 SSE 逐行解析器：
- * - 不引入额外重型依赖，支持流式即时取消（取消协程立即 call.cancel()）；
+ * - 不引入额外重型依赖，使用 callbackFlow + awaitClose 在取消协程瞬间立即 call.cancel() 切断底层连接；
  * - 同时兼容标准空行分隔 SSE 与部分中转站省略空行的连续 JSON data: 行；
  * - 统一完成网络异常与 HTTP 401/403/404/429/超时分类映射。
  */
@@ -36,48 +37,67 @@ object SseParser {
     }
 
     /**
-     * 发起流式请求并逐条吐出 SSE 的 data 事件文本
+     * 发起流式请求并逐条吐出 SSE 的 data 事件文本。
+     * 采用 callbackFlow 承载，下游取消（如点击「停止」）时会立刻触发 awaitClose 中的 call.cancel()，
+     * 立即中断阻塞中的 call.execute() 或 source.readUtf8Line()，无需等待下一行数据或超时。
      */
-    fun streamDataEvents(client: OkHttpClient, request: Request): Flow<String> = flow {
+    fun streamDataEvents(client: OkHttpClient, request: Request): Flow<String> = callbackFlow {
         val call: Call = client.newCall(request)
-        try {
-            val response = try {
-                call.execute()
-            } catch (e: IOException) {
-                if (call.isCanceled()) throw CancellationException("请求已取消", e)
-                throw mapIoException(e)
-            }
-
-            response.use { resp ->
-                if (!resp.isSuccessful) {
-                    val errorBody = resp.body?.string().orEmpty()
-                    throw mapHttpError(resp.code, errorBody)
+        val ioJob = launch(Dispatchers.IO) {
+            try {
+                val response = try {
+                    call.execute()
+                } catch (e: IOException) {
+                    if (call.isCanceled()) {
+                        close()
+                        return@launch
+                    }
+                    close(mapIoException(e))
+                    return@launch
                 }
 
-                val body = resp.body
-                    ?: throw LlmException.ApiError(resp.code, "服务端返回空响应体")
+                response.use { resp ->
+                    if (!resp.isSuccessful) {
+                        val errorBody = resp.body?.string().orEmpty()
+                        close(mapHttpError(resp.code, errorBody))
+                        return@launch
+                    }
 
-                val source = body.source()
-                parseBufferedSource(source) { dataPayload ->
-                    currentCoroutineContext().ensureActive()
-                    emit(dataPayload)
+                    val body = resp.body
+                    if (body == null) {
+                        close(LlmException.ApiError(resp.code, "服务端返回空响应体"))
+                        return@launch
+                    }
+
+                    val source = body.source()
+                    parseBufferedSource(source) { dataPayload ->
+                        send(dataPayload)
+                    }
                 }
-            }
-        } catch (e: CancellationException) {
-            call.cancel()
-            throw e
-        } catch (e: LlmException) {
-            throw e
-        } catch (e: IOException) {
-            if (call.isCanceled()) throw CancellationException("请求已取消", e)
-            throw mapIoException(e)
-        } finally {
-            if (!call.isCanceled()) {
-                // 正常结束或异常退出时确保释放连接资源
+                close()
+            } catch (e: CancellationException) {
                 call.cancel()
+                throw e
+            } catch (e: LlmException) {
+                close(e)
+            } catch (e: IOException) {
+                if (call.isCanceled()) {
+                    close()
+                } else {
+                    close(mapIoException(e))
+                }
+            } catch (e: Exception) {
+                close(e)
             }
         }
-    }.flowOn(Dispatchers.IO)
+
+        awaitClose {
+            if (!call.isCanceled()) {
+                call.cancel()
+            }
+            ioJob.cancel()
+        }
+    }
 
     /**
      * 纯 BufferedSource SSE 逐行解析核心（独立抽出便于单元测试直接覆盖）

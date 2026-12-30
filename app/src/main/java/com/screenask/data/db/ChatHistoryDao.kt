@@ -38,4 +38,10 @@ interface ChatHistoryDao {
 
     @Update
     suspend fun updateTurn(turn: ChatTurnEntity)
+
+    @Query("DELETE FROM chat_turns WHERE id = :turnId")
+    suspend fun deleteTurnById(turnId: Long)
+
+    @Query("SELECT COUNT(*) FROM chat_turns WHERE sessionId = :sessionId")
+    suspend fun countTurnsForSession(sessionId: Long): Int
 }

@@ -2,11 +2,17 @@ package com.screenask.provider
 
 import com.screenask.capture.EncodedImage
 import com.screenask.data.prefs.GeminiThinkingMode
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import okhttp3.OkHttpClient
+import okhttp3.Request
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.SocketPolicy
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -14,6 +20,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import java.net.SocketTimeoutException
+import java.util.concurrent.TimeUnit
 
 /**
  * OpenAI 兼容协议、Google Gemini 原生协议与 SSE 解析器的端到端单元测试
@@ -293,5 +300,107 @@ class ProviderProtocolsTest {
         val readErr = SseParser.mapIoException(SocketTimeoutException("Read timed out"))
         assertTrue(connectErr.userMessage.contains("连接服务器超时"))
         assertTrue(readErr.userMessage.contains("等待模型首字输出超时"))
+    }
+
+    @Test
+    fun `SSE 阻塞等待首字时取消协程立即切断底层请求不卡超时`() = runBlocking {
+        server.enqueue(
+            MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE)
+        )
+        val slowClient = OkHttpClient.Builder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .build()
+        val req = Request.Builder()
+            .url(server.url("/v1/chat/completions"))
+            .build()
+
+        val collectJob = launch(Dispatchers.Default) {
+            SseParser.streamDataEvents(slowClient, req).collect { }
+        }
+
+        // 确保请求已经到达服务端并阻塞在 call.execute()
+        val recorded = server.takeRequest(5, TimeUnit.SECONDS)
+        assertTrue("请求应已抵达 MockWebServer", recorded != null)
+
+        val cancelStartMs = System.currentTimeMillis()
+        collectJob.cancel()
+        collectJob.join()
+        val elapsedMs = System.currentTimeMillis() - cancelStartMs
+
+        assertTrue("取消后应在 2 秒内立即断开连接，实际耗时 ${elapsedMs}ms", elapsedMs < 2000L)
+        slowClient.dispatcher.executorService.shutdown()
+        slowClient.connectionPool.evictAll()
+    }
+
+    @Test
+    fun `SSE 收到首条事件后阻塞等待下一行时取消立即断网`() = runBlocking {
+        val releaseServer = java.util.concurrent.CountDownLatch(1)
+        val loopbackServer = java.net.ServerSocket(0)
+        val serverThread = Thread {
+            try {
+                loopbackServer.accept().use { socket ->
+                    // 读完客户端 HTTP 请求头
+                    val reader = socket.getInputStream().bufferedReader()
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        if (line.isEmpty()) break
+                    }
+                    val firstChunk = "data: {\"choices\":[{\"delta\":{\"content\":\"第一句\"}}]}\n\n"
+                    val out = socket.getOutputStream()
+                    val responseHead = "HTTP/1.1 200 OK\r\n" +
+                        "Content-Type: text/event-stream; charset=utf-8\r\n" +
+                        "Connection: close\r\n\r\n" +
+                        firstChunk
+                    out.write(responseHead.toByteArray(Charsets.UTF_8))
+                    out.flush()
+                    // 发送完首条事件后持续挂起连接，模拟模型思考卡顿
+                    releaseServer.await(15, TimeUnit.SECONDS)
+                }
+            } catch (_: Exception) {
+                // 客户端主动断网后忽略写入/关闭异常
+            }
+        }.apply { isDaemon = true; start() }
+
+        val slowClient = OkHttpClient.Builder()
+            .readTimeout(30, TimeUnit.SECONDS)
+            .build()
+        try {
+            val provider = OpenAiCompatibleProvider(
+                client = slowClient,
+                rawBaseUrl = "http://127.0.0.1:${loopbackServer.localPort}/v1",
+                apiKey = "k"
+            )
+
+            val firstReceived = CompletableDeferred<ChatDelta>()
+            val collectJob = launch(Dispatchers.Default) {
+                provider.streamChat(
+                    ChatRequest(
+                        modelId = "m",
+                        systemPrompt = "",
+                        messages = listOf(ChatMessage(ChatRole.USER, "hi"))
+                    )
+                ).collect { delta ->
+                    if (!firstReceived.isCompleted) {
+                        firstReceived.complete(delta)
+                    }
+                }
+            }
+
+            assertEquals(ChatDelta.Content("第一句"), firstReceived.await())
+
+            val cancelStartMs = System.currentTimeMillis()
+            collectJob.cancel()
+            collectJob.join()
+            val elapsedMs = System.currentTimeMillis() - cancelStartMs
+
+            assertTrue("流式中间取消应在 2 秒内立即断开，实际耗时 ${elapsedMs}ms", elapsedMs < 2000L)
+        } finally {
+            releaseServer.countDown()
+            loopbackServer.close()
+            serverThread.join(1000L)
+            slowClient.dispatcher.executorService.shutdown()
+            slowClient.connectionPool.evictAll()
+        }
     }
 }

@@ -20,18 +20,25 @@ import java.util.UUID
  * - 负责多轮会话与题图的本地持久化（Room + 私有目录 JPEG）；
  * - 历史卡片墙使用按尺寸采样 + 6MB 上限 LruCache 解码缩略图，滚动几十条记录也绝不 OOM。
  */
-class HistoryRepository(
-    context: Context,
+class HistoryRepository internal constructor(
+    private val imageDir: File,
     private val historyDao: ChatHistoryDao
 ) {
 
-    private val imageDir: File = File(context.applicationContext.filesDir, "history_images").apply {
-        if (!exists()) mkdirs()
+    constructor(context: Context, historyDao: ChatHistoryDao) : this(
+        imageDir = File(context.applicationContext.filesDir, "history_images"),
+        historyDao = historyDao
+    )
+
+    init {
+        if (!imageDir.exists()) imageDir.mkdirs()
     }
 
-    // 历史卡片墙专用轻量缩略图缓存（上限 6MB）
-    private val thumbnailCache = object : LruCache<String, Bitmap>(6 * 1024 * 1024) {
-        override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
+    // 历史卡片墙专用轻量缩略图缓存（上限 6MB，延迟初始化便于纯 JVM 单元测试）
+    private val thumbnailCache: LruCache<String, Bitmap> by lazy {
+        object : LruCache<String, Bitmap>(6 * 1024 * 1024) {
+            override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
+        }
     }
 
     val allSessionsFlow: Flow<List<ChatSessionEntity>> = historyDao.observeAllSessions()
@@ -117,6 +124,7 @@ class HistoryRepository(
         )
         val turnId = historyDao.insertTurn(turn)
 
+        val actualTurnCount = historyDao.countTurnsForSession(sessionId)
         historyDao.getSessionById(sessionId)?.let { session ->
             val newTitle = if (session.turnCount == 0 || session.title == "新对话" || session.title == "题目截屏") {
                 userPrompt.trim().take(36).ifBlank { "题目提问" }
@@ -127,7 +135,7 @@ class HistoryRepository(
                 session.copy(
                     title = newTitle,
                     lastModelName = modelDisplayName,
-                    turnCount = maxOf(session.turnCount, turnIndex + 1),
+                    turnCount = actualTurnCount,
                     updatedAt = now
                 )
             )
@@ -162,6 +170,35 @@ class HistoryRepository(
             )
         }
         return updatedTurn
+    }
+
+    /**
+     * 删除单条失败或未产出任何内容的空轮次，并同步修正该会话的真实轮数、摘要与默认标题
+     */
+    suspend fun deleteTurn(turn: ChatTurnEntity) {
+        historyDao.deleteTurnById(turn.id)
+        val remaining = historyDao.getSessionWithTurns(turn.sessionId) ?: return
+        val sorted = remaining.sortedTurns
+        val session = remaining.session
+        val lastEffectiveTurn = sorted.lastOrNull {
+            it.answerText.isNotBlank() || it.reasoningText.isNotBlank()
+        }
+        val refreshedSnippet = lastEffectiveTurn?.let {
+            buildCleanSnippet(it.answerText.ifBlank { it.reasoningText })
+        }.orEmpty()
+        val refreshedTitle = if (sorted.isEmpty()) {
+            if (session.imagePath.isNotBlank()) "题目截屏" else "新对话"
+        } else {
+            session.title
+        }
+        historyDao.updateSession(
+            session.copy(
+                title = refreshedTitle,
+                turnCount = sorted.size,
+                previewSnippet = refreshedSnippet,
+                updatedAt = System.currentTimeMillis()
+            )
+        )
     }
 
     suspend fun getSessionWithTurns(sessionId: Long): ChatSessionWithTurns? {

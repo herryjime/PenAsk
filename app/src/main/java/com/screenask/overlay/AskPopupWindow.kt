@@ -171,6 +171,7 @@ class AskPopupWindow(
     private val turnsList = mutableStateListOf<ConversationTurnUi>()
     private var streamJob: Job? = null
     private var tickerJob: Job? = null
+    private var activePendingTurnKey: String? = null
     private var isStreaming by mutableStateOf(false)
     private var waitingStageLabel by mutableStateOf("")
     private var waitingElapsedSec by mutableStateOf(0)
@@ -422,6 +423,14 @@ class AskPopupWindow(
     }
 
     private fun cancelStreamingAndKeepPartial() {
+        val pendingKey = activePendingTurnKey
+        activePendingTurnKey = null
+        if (pendingKey != null) {
+            val idx = turnsList.indexOfFirst { it.key == pendingKey }
+            if (idx >= 0 && turnsList[idx].answer.isBlank() && turnsList[idx].reasoning.isBlank()) {
+                turnsList.removeAt(idx)
+            }
+        }
         streamJob?.cancel()
         streamJob = null
         tickerJob?.cancel()
@@ -464,6 +473,7 @@ class AskPopupWindow(
         val priorTurnsSnapshot = turnsList.toList()
         val newTurnIndex = priorTurnsSnapshot.size
         val localTurnKey = "turn_${System.currentTimeMillis()}_$newTurnIndex"
+        activePendingTurnKey = localTurnKey
         turnsList.add(
             ConversationTurnUi(
                 key = localTurnKey,
@@ -473,19 +483,50 @@ class AskPopupWindow(
                 modelName = selectedItem.model.displayName
             )
         )
-        val uiSlotIndex = turnsList.lastIndex
 
-        tickerJob = serviceScope.launch {
+        val myTickerJob = serviceScope.launch {
             while (isStreaming) {
                 delay(1000L)
                 waitingElapsedSec += 1
             }
         }
+        tickerJob = myTickerJob
 
         streamJob = serviceScope.launch {
+            val myStreamJob = coroutineContext[Job]
             var persistedTurn: ChatTurnEntity? = null
             val reasoningSb = StringBuilder()
             val answerSb = StringBuilder()
+
+            fun removeLocalEmptySlot() {
+                if (activePendingTurnKey == localTurnKey) {
+                    activePendingTurnKey = null
+                }
+                val idx = turnsList.indexOfFirst { it.key == localTurnKey }
+                if (idx >= 0) {
+                    turnsList.removeAt(idx)
+                }
+            }
+
+            fun deleteEmptyPersistedTurnAsync() {
+                val turnEntity = persistedTurn ?: return
+                persistedTurn = null
+                serviceScope.launch {
+                    container.historyRepository.deleteTurn(turnEntity)
+                }
+            }
+
+            fun savePartialPersistedTurnAsync() {
+                val turnEntity = persistedTurn ?: return
+                serviceScope.launch {
+                    container.historyRepository.updateTurnResult(
+                        turn = turnEntity,
+                        reasoningText = reasoningSb.toString(),
+                        answerText = answerSb.toString(),
+                        modelDisplayName = selectedItem.model.displayName
+                    )
+                }
+            }
 
             try {
                 pendingSessionCreateJob?.join()
@@ -575,14 +616,17 @@ class AskPopupWindow(
                 )
 
                 flow.collect { delta ->
-                    tickerJob?.cancel()
-                    tickerJob = null
+                    if (tickerJob === myTickerJob) {
+                        myTickerJob.cancel()
+                        tickerJob = null
+                    }
                     when (delta) {
                         is ChatDelta.Reasoning -> reasoningSb.append(delta.text)
                         is ChatDelta.Content -> answerSb.append(delta.text)
                     }
-                    if (uiSlotIndex in turnsList.indices && turnsList[uiSlotIndex].key == localTurnKey) {
-                        turnsList[uiSlotIndex] = turnsList[uiSlotIndex].copy(
+                    val idx = turnsList.indexOfFirst { it.key == localTurnKey }
+                    if (idx >= 0) {
+                        turnsList[idx] = turnsList[idx].copy(
                             reasoning = reasoningSb.toString(),
                             answer = answerSb.toString()
                         )
@@ -590,10 +634,14 @@ class AskPopupWindow(
                 }
 
                 if (answerSb.isEmpty() && reasoningSb.isEmpty()) {
-                    errorMessage = "模型未返回任何内容，请检查模型 ID 或稍后重试"
-                    errorSuggestsConfig = true
-                    if (uiSlotIndex in turnsList.indices && turnsList[uiSlotIndex].key == localTurnKey) {
-                        turnsList.removeAt(uiSlotIndex)
+                    if (streamJob === myStreamJob) {
+                        errorMessage = "模型未返回任何内容，请检查模型 ID 或稍后重试"
+                        errorSuggestsConfig = true
+                    }
+                    removeLocalEmptySlot()
+                    persistedTurn?.let { turnEntity ->
+                        persistedTurn = null
+                        container.historyRepository.deleteTurn(turnEntity)
                     }
                 } else {
                     persistedTurn?.let { turnEntity ->
@@ -606,40 +654,48 @@ class AskPopupWindow(
                     }
                 }
             } catch (e: CancellationException) {
-                // 用户手动点停止或新建卡片，尽量把已生成的部分回答落库不丢失
+                // 用户手动点停止、连点重发或新建卡片：已有部分内容则保存，若为空则彻底删掉空白轮次
                 if (answerSb.isNotEmpty() || reasoningSb.isNotEmpty()) {
-                    persistedTurn?.let { turnEntity ->
-                        serviceScope.launch {
-                            container.historyRepository.updateTurnResult(
-                                turn = turnEntity,
-                                reasoningText = reasoningSb.toString(),
-                                answerText = answerSb.toString(),
-                                modelDisplayName = selectedItem.model.displayName
-                            )
-                        }
-                    }
+                    savePartialPersistedTurnAsync()
+                } else {
+                    removeLocalEmptySlot()
+                    deleteEmptyPersistedTurnAsync()
                 }
             } catch (e: LlmException) {
-                errorMessage = e.userMessage
-                errorSuggestsConfig = e.shouldPromptConfigEdit
-                if (answerSb.isEmpty() && reasoningSb.isEmpty() &&
-                    uiSlotIndex in turnsList.indices && turnsList[uiSlotIndex].key == localTurnKey
-                ) {
-                    turnsList.removeAt(uiSlotIndex)
+                if (streamJob === myStreamJob) {
+                    errorMessage = e.userMessage
+                    errorSuggestsConfig = e.shouldPromptConfigEdit
+                }
+                if (answerSb.isEmpty() && reasoningSb.isEmpty()) {
+                    removeLocalEmptySlot()
+                    deleteEmptyPersistedTurnAsync()
+                } else {
+                    savePartialPersistedTurnAsync()
                 }
             } catch (e: Exception) {
-                errorMessage = "请求异常：${e.localizedMessage ?: "未知错误"}"
-                errorSuggestsConfig = false
-                if (answerSb.isEmpty() && reasoningSb.isEmpty() &&
-                    uiSlotIndex in turnsList.indices && turnsList[uiSlotIndex].key == localTurnKey
-                ) {
-                    turnsList.removeAt(uiSlotIndex)
+                if (streamJob === myStreamJob) {
+                    errorMessage = "请求异常：${e.localizedMessage ?: "未知错误"}"
+                    errorSuggestsConfig = false
+                }
+                if (answerSb.isEmpty() && reasoningSb.isEmpty()) {
+                    removeLocalEmptySlot()
+                    deleteEmptyPersistedTurnAsync()
+                } else {
+                    savePartialPersistedTurnAsync()
                 }
             } finally {
-                tickerJob?.cancel()
-                tickerJob = null
-                isStreaming = false
-                streamJob = null
+                // 始终停掉本任务对应的计时器；但仅当自己仍是当前活跃任务时才重置全局流式状态，避免连点竞态错乱
+                myTickerJob.cancel()
+                if (activePendingTurnKey == localTurnKey) {
+                    activePendingTurnKey = null
+                }
+                if (streamJob === myStreamJob) {
+                    if (tickerJob === myTickerJob) {
+                        tickerJob = null
+                    }
+                    isStreaming = false
+                    streamJob = null
+                }
             }
         }
     }
