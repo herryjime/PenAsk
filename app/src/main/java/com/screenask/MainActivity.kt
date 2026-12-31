@@ -209,10 +209,10 @@ private fun HomeDashboardScreen(container: AppContainer, onGoProviders: () -> Un
                         FilterChip(settings.imageMaxEdgePx == px, { scope.launch { prefs.setImageMaxEdgePx(px) } }, { Text("${px}px") })
                     }
                 }
-                LabeledSlider("JPEG 压缩质量：${settings.jpegQuality}%", settings.jpegQuality.toFloat(), 60f..95f) {
+                LabeledSlider({ "JPEG 压缩质量：${it.roundToInt()}%" }, settings.jpegQuality.toFloat(), 60f..95f) {
                     scope.launch { prefs.setJpegQuality(it.roundToInt()) }
                 }
-                LabeledSlider("请求超时：${settings.requestTimeoutSec} 秒", settings.requestTimeoutSec.toFloat(), 15f..120f) {
+                LabeledSlider({ "请求超时：${it.roundToInt()} 秒" }, settings.requestTimeoutSec.toFloat(), 15f..120f) {
                     scope.launch { prefs.setRequestTimeoutSec(it.roundToInt()) }
                 }
                 Text("Gemini 思考速度档位：${settings.geminiThinkingMode.label}", style = MaterialTheme.typography.bodyMedium)
@@ -232,7 +232,7 @@ private fun HomeDashboardScreen(container: AppContainer, onGoProviders: () -> Un
                         enabled = proxyDraft.trim() != settings.httpProxy
                     ) { Text("保存") }
                 }
-                LabeledSlider("解答正文字号：${settings.answerFontSizePx} px", settings.answerFontSizePx.toFloat(), 13f..20f, steps = 6) {
+                LabeledSlider({ "解答正文字号：${it.roundToInt()} px" }, settings.answerFontSizePx.toFloat(), 13f..20f, steps = 6) {
                     scope.launch { prefs.setAnswerFontSizePx(it.roundToInt()) }
                 }
                 HorizontalDivider()
@@ -255,10 +255,10 @@ private fun HomeDashboardScreen(container: AppContainer, onGoProviders: () -> Un
 
             // 4. 悬浮球与浮层偏好
             SettingCard("悬浮球与浮层偏好") {
-                LabeledSlider("悬浮球直径：${settings.ballSizeDp} dp", settings.ballSizeDp.toFloat(), 36f..56f, steps = 19) {
+                LabeledSlider({ "悬浮球直径：${it.roundToInt()} dp" }, settings.ballSizeDp.toFloat(), 36f..56f, steps = 19) {
                     scope.launch { prefs.setBallSizeDp(it.roundToInt()) }
                 }
-                LabeledSlider("悬浮球透明度：${(settings.ballAlpha * 100).roundToInt()}%", settings.ballAlpha, 0.30f..1.0f) {
+                LabeledSlider({ "悬浮球透明度：${(it * 100).roundToInt()}%" }, settings.ballAlpha, 0.30f..1.0f) {
                     scope.launch { prefs.setBallAlpha(it) }
                 }
                 ToggleSettingRow("闲置 3 秒自动贴边半隐藏", "已避开 MagicOS 侧滑返回手势，边缘轻松拖出", settings.autoSemiHide) {
@@ -287,9 +287,22 @@ private fun SettingCard(title: String, spacing: androidx.compose.ui.unit.Dp = 10
 }
 
 @Composable
-private fun LabeledSlider(label: String, value: Float, range: ClosedFloatingPointRange<Float>, steps: Int = 0, onChange: (Float) -> Unit) {
-    Text(label, style = MaterialTheme.typography.bodyMedium)
-    Slider(value = value, onValueChange = onChange, valueRange = range, steps = steps)
+private fun LabeledSlider(
+    label: (Float) -> String,
+    value: Float,
+    range: ClosedFloatingPointRange<Float>,
+    steps: Int = 0,
+    onCommit: (Float) -> Unit
+) {
+    var draft by remember(value) { mutableFloatStateOf(value) }
+    Text(label(draft), style = MaterialTheme.typography.bodyMedium)
+    Slider(
+        value = draft,
+        onValueChange = { draft = it },
+        onValueChangeFinished = { onCommit(draft) },
+        valueRange = range,
+        steps = steps
+    )
 }
 
 @Composable

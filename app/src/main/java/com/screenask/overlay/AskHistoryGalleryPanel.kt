@@ -22,9 +22,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.screenask.data.HistoryRepository
 import com.screenask.data.db.ChatSessionEntity
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+
+private val HISTORY_TIME_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("MM-dd HH:mm")
 
 /** 平铺排开的 2 列历史记录卡片墙（含悬浮窗安全的卡片内删除二次确认遮罩） */
 @Composable
@@ -126,7 +128,10 @@ private fun HistorySessionGridCard(
             }
             Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
                 Text("${session.turnCount} 轮", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-                Text(SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(session.updatedAt)), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                val formattedTime = remember(session.updatedAt) {
+                    HISTORY_TIME_FORMATTER.format(Instant.ofEpochMilli(session.updatedAt).atZone(ZoneId.systemDefault()))
+                }
+                Text(formattedTime, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
     }

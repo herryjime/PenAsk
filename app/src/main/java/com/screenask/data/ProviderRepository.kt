@@ -1,57 +1,110 @@
 package com.screenask.data
 
+import androidx.compose.runtime.Immutable
 import com.screenask.data.crypto.CryptoKeyStore
-import com.screenask.data.db.*
+import com.screenask.data.db.ApiProtocol
+import com.screenask.data.db.ModelEntity
+import com.screenask.data.db.ProviderDao
+import com.screenask.data.db.ProviderEntity
+import com.screenask.data.db.ProviderWithModels
 import com.screenask.data.prefs.SettingsDataStore
-import com.screenask.provider.*
+import com.screenask.provider.ChatDelta
+import com.screenask.provider.ChatRequest
+import com.screenask.provider.GeminiProvider
+import com.screenask.provider.HttpClientPool
+import com.screenask.provider.LlmException
+import com.screenask.provider.LlmProvider
+import com.screenask.provider.OpenAiCompatibleProvider
+import com.screenask.provider.PresetModelSpec
+import com.screenask.provider.RemoteModel
+import com.screenask.provider.SseParser
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
-import okhttp3.Dns
-import okhttp3.OkHttpClient
-import java.net.*
-import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.withContext
 
-data class SelectableModelItem(val provider: ProviderEntity, val model: ModelEntity)
+@Immutable
+data class SelectableModelItem(
+    val provider: ProviderEntity,
+    val model: ModelEntity
+)
 
-/** 供应商与模型业务仓库：统一封装 Room 持久化、Keystore 加解密、IPv4 优先 DNS/代理与协议工厂 */
+/**
+ * 供应商与模型业务仓库：
+ * 统一封装 Room 持久化、Keystore 缓存加解密、HttpClientPool 连接复用与静默 DNS 预热。
+ */
 class ProviderRepository(
     private val providerDao: ProviderDao,
     private val keyStore: CryptoKeyStore,
     private val settingsDataStore: SettingsDataStore,
-    private val baseHttpClient: OkHttpClient
+    private val httpClientPool: HttpClientPool
 ) {
-    val providersWithModelsFlow: Flow<List<ProviderWithModels>> = providerDao.observeProvidersWithModels()
+    val providersWithModelsFlow: Flow<List<ProviderWithModels>> =
+        providerDao.observeProvidersWithModels().distinctUntilChanged()
 
-    fun maskStoredKey(encryptedKey: String): String = CryptoKeyStore.maskKey(keyStore.decrypt(encryptedKey))
+    /** 返回缓存后的脱敏 API Key，避免 Compose 重组期间触发 Keystore Binder IPC */
+    fun maskStoredKey(encryptedKey: String): String = keyStore.maskEncrypted(encryptedKey)
 
     suspend fun createProvider(
-        name: String, protocol: ApiProtocol, baseUrl: String, plainApiKey: String,
-        customHeadersJson: String, initialModels: List<PresetModelSpec> = emptyList()
+        name: String,
+        protocol: ApiProtocol,
+        baseUrl: String,
+        plainApiKey: String,
+        customHeadersJson: String,
+        initialModels: List<PresetModelSpec> = emptyList()
     ): Long {
+        val encrypted = withContext(Dispatchers.IO) { keyStore.encrypt(plainApiKey.trim()) }
         val providerId = providerDao.insertProvider(
             ProviderEntity(
-                name = name.trim(), protocol = protocol.name, baseUrl = baseUrl.trim(),
-                encryptedApiKey = keyStore.encrypt(plainApiKey.trim()),
-                customHeadersJson = customHeadersJson.trim(), enabled = true, sortOrder = providerDao.countProviders()
+                name = name.trim(),
+                protocol = protocol.name,
+                baseUrl = baseUrl.trim(),
+                encryptedApiKey = encrypted,
+                customHeadersJson = customHeadersJson.trim(),
+                enabled = true,
+                sortOrder = providerDao.countProviders()
             )
         )
         if (initialModels.isNotEmpty()) {
-            providerDao.insertModels(initialModels.mapIndexed { idx, s ->
-                ModelEntity(providerId = providerId, displayName = s.displayName, modelId = s.modelId, supportsVision = s.supportsVision, enabled = true, sortOrder = idx)
-            })
+            providerDao.insertModels(
+                initialModels.mapIndexed { idx, s ->
+                    ModelEntity(
+                        providerId = providerId,
+                        displayName = s.displayName,
+                        modelId = s.modelId,
+                        supportsVision = s.supportsVision,
+                        enabled = true,
+                        sortOrder = idx
+                    )
+                }
+            )
         }
         return providerId
     }
 
     suspend fun updateProvider(
-        existing: ProviderEntity, name: String, protocol: ApiProtocol, baseUrl: String,
-        newPlainApiKey: String?, customHeadersJson: String, enabled: Boolean
+        existing: ProviderEntity,
+        name: String,
+        protocol: ApiProtocol,
+        baseUrl: String,
+        newPlainApiKey: String?,
+        customHeadersJson: String,
+        enabled: Boolean
     ) {
+        val encrypted = if (newPlainApiKey != null) {
+            withContext(Dispatchers.IO) { keyStore.encrypt(newPlainApiKey.trim()) }
+        } else {
+            existing.encryptedApiKey
+        }
         providerDao.updateProvider(
             existing.copy(
-                name = name.trim(), protocol = protocol.name, baseUrl = baseUrl.trim(),
-                encryptedApiKey = newPlainApiKey?.let { keyStore.encrypt(it.trim()) } ?: existing.encryptedApiKey,
-                customHeadersJson = customHeadersJson.trim(), enabled = enabled
+                name = name.trim(),
+                protocol = protocol.name,
+                baseUrl = baseUrl.trim(),
+                encryptedApiKey = encrypted,
+                customHeadersJson = customHeadersJson.trim(),
+                enabled = enabled
             )
         )
     }
@@ -62,54 +115,74 @@ class ProviderRepository(
     suspend fun deleteProvider(provider: ProviderEntity) = providerDao.deleteProvider(provider)
 
     suspend fun saveModel(model: ModelEntity): Long =
-        if (model.id == 0L) providerDao.insertModel(model) else { providerDao.updateModel(model); model.id }
+        if (model.id == 0L) {
+            providerDao.insertModel(model)
+        } else {
+            providerDao.updateModel(model)
+            model.id
+        }
 
     suspend fun deleteModel(model: ModelEntity) = providerDao.deleteModel(model)
 
     suspend fun addRemoteModelsToProvider(providerId: Long, selected: List<RemoteModel>) {
         val existingIds = providerDao.getProvidersWithModelsOnce()
-            .firstOrNull { it.provider.id == providerId }?.models?.mapTo(hashSetOf()) { it.modelId } ?: emptySet()
+            .firstOrNull { it.provider.id == providerId }
+            ?.models
+            ?.mapTo(hashSetOf()) { it.modelId }
+            ?: emptySet()
         val toInsert = selected.filter { it.id !in existingIds }.mapIndexed { idx, r ->
-            ModelEntity(providerId = providerId, displayName = r.displayName, modelId = r.id, supportsVision = r.supportsVisionHint, enabled = true, sortOrder = existingIds.size + idx)
+            ModelEntity(
+                providerId = providerId,
+                displayName = r.displayName,
+                modelId = r.id,
+                supportsVision = r.supportsVisionHint,
+                enabled = true,
+                sortOrder = existingIds.size + idx
+            )
         }
         if (toInsert.isNotEmpty()) providerDao.insertModels(toInsert)
     }
 
-    suspend fun fetchRemoteModels(provider: ProviderEntity): List<RemoteModel> = createLlmProvider(provider).listModels()
-    suspend fun testModelConnection(provider: ProviderEntity, modelId: String): Long = createLlmProvider(provider).testConnection(modelId)
-    suspend fun streamChat(provider: ProviderEntity, model: ModelEntity, request: ChatRequest): Flow<ChatDelta> =
-        createLlmProvider(provider).streamChat(request)
+    suspend fun fetchRemoteModels(provider: ProviderEntity): List<RemoteModel> =
+        createLlmProvider(provider).listModels()
 
-    private suspend fun createLlmProvider(provider: ProviderEntity): LlmProvider {
+    suspend fun testModelConnection(provider: ProviderEntity, modelId: String): Long =
+        createLlmProvider(provider).testConnection(modelId)
+
+    suspend fun streamChat(
+        provider: ProviderEntity,
+        model: ModelEntity,
+        request: ChatRequest
+    ): Flow<ChatDelta> = createLlmProvider(provider).streamChat(request)
+
+    /** 弹出卡片时静默预热默认供应商域名 DNS（不发 API 请求，零额外费用） */
+    suspend fun prewarmPreferredProviderDns(preferredModelDbId: Long? = null) {
+        val targetBaseUrl = withContext(Dispatchers.IO) {
+            val groups = providerDao.getProvidersWithModelsOnce()
+                .filter { it.provider.enabled && it.provider.apiProtocol != ApiProtocol.ANTHROPIC_NATIVE }
+            val resolvedId = preferredModelDbId ?: settingsDataStore.settingsFlow.first().lastSelectedModelDbId
+            val matched = groups.firstOrNull { g -> g.models.any { it.enabled && it.id == resolvedId } }
+                ?: groups.firstOrNull { g -> g.models.any { it.enabled && it.supportsVision } }
+                ?: groups.firstOrNull { g -> g.models.any { it.enabled } }
+            matched?.provider?.baseUrl
+        } ?: return
+        httpClientPool.prewarmDns(targetBaseUrl)
+    }
+
+    /** 将 Keystore 解密、Header 解析与客户端获取全部放在 IO 线程，确保主线程零卡顿 */
+    private suspend fun createLlmProvider(provider: ProviderEntity): LlmProvider = withContext(Dispatchers.IO) {
         val settings = settingsDataStore.settingsFlow.first()
-        val timeoutSec = settings.requestTimeoutSec.toLong().coerceIn(15L, 180L)
-        val client = baseHttpClient.newBuilder()
-            .connectTimeout(timeoutSec.coerceAtMost(20L), TimeUnit.SECONDS)
-            .readTimeout(timeoutSec, TimeUnit.SECONDS)
-            .writeTimeout(timeoutSec, TimeUnit.SECONDS)
-            .dns(Ipv4FirstDns)
-            .apply { parseHttpProxy(settings.httpProxy)?.let(::proxy) }
-            .build()
+        val client = httpClientPool.clientFor(settings.requestTimeoutSec, settings.httpProxy)
         val key = keyStore.decrypt(provider.encryptedApiKey)
         val headers = SseParser.parseCustomHeaders(provider.customHeadersJson)
-        return when (provider.apiProtocol) {
+        when (provider.apiProtocol) {
             ApiProtocol.OPENAI_COMPATIBLE -> OpenAiCompatibleProvider(client, provider.baseUrl, key, headers)
             ApiProtocol.GEMINI_NATIVE -> GeminiProvider(client, provider.baseUrl, key, headers)
-            ApiProtocol.ANTHROPIC_NATIVE -> throw LlmException.ApiError(-1, "Anthropic 原生协议暂未接入，请先使用 OpenAI 兼容或 Google Gemini 原生协议", true)
+            ApiProtocol.ANTHROPIC_NATIVE -> throw LlmException.ApiError(
+                httpCode = -1,
+                message = "Anthropic 原生协议暂未接入，请先使用 OpenAI 兼容或 Google Gemini 原生协议",
+                shouldPromptConfigEdit = true
+            )
         }
-    }
-
-    private fun parseHttpProxy(raw: String): Proxy? {
-        val cleaned = raw.trim().removePrefix("http://").removePrefix("https://").trimEnd('/')
-        val colon = cleaned.lastIndexOf(':')
-        if (colon <= 0 || colon == cleaned.lastIndex) return null
-        val host = cleaned.substring(0, colon).trim()
-        val port = cleaned.substring(colon + 1).trim().toIntOrNull() ?: return null
-        return if (host.isNotEmpty() && port in 1..65535) Proxy(Proxy.Type.HTTP, InetSocketAddress.createUnresolved(host, port)) else null
-    }
-
-    private object Ipv4FirstDns : Dns {
-        override fun lookup(hostname: String): List<InetAddress> =
-            Dns.SYSTEM.lookup(hostname).sortedBy { if (it is Inet4Address) 0 else 1 }
     }
 }

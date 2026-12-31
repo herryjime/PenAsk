@@ -9,7 +9,6 @@
   <script src="markdown-it.min.js"></script>
   <script src="katex.min.js"></script>
   <script src="mhchem.min.js"></script>
-  <script src="highlight.min.js"></script>
 </head>
 <body>
   <div id="app">
@@ -18,22 +17,49 @@
 
   <script>
     (function () {
+      let hljsLoadState = window.hljs ? 'loaded' : 'idle';
+      let lastCommittedPayload = null;
+
+      function ensureHljsLoaded() {
+        if (hljsLoadState !== 'idle') return;
+        hljsLoadState = 'loading';
+        const script = document.createElement('script');
+        script.src = 'highlight.min.js';
+        script.onload = function () {
+          hljsLoadState = 'loaded';
+          if (lastCommittedPayload && lastCommittedPayload.turns && lastCommittedPayload.turns.length > 0) {
+            for (let i = 0; i < container.children.length; i++) {
+              const block = container.children[i];
+              block.dataset.sig = '';
+              block.dataset.reasoningSig = '';
+              block.dataset.answerSig = '';
+            }
+            pendingPayload = lastCommittedPayload;
+            scheduleFlush();
+          }
+        };
+        script.onerror = function () { hljsLoadState = 'error'; };
+        document.head.appendChild(script);
+      }
+
       const md = window.markdownit({
         html: false,
         linkify: true,
         breaks: true,
         typographer: false,
         highlight: function (code, lang) {
-          if (lang && window.hljs && window.hljs.getLanguage(lang)) {
+          if (!window.hljs) {
+            ensureHljsLoaded();
+            return '';
+          }
+          if (lang && window.hljs.getLanguage(lang)) {
             try {
               return window.hljs.highlight(code, { language: lang, ignoreIllegals: true }).value;
             } catch (_) {}
           }
-          if (window.hljs) {
-            try {
-              return window.hljs.highlightAuto(code).value;
-            } catch (_) {}
-          }
+          try {
+            return window.hljs.highlightAuto(code).value;
+          } catch (_) {}
           return '';
         }
       });
@@ -229,8 +255,10 @@
       function flushRender() {
         rafScheduled = false;
         if (!pendingPayload) return;
-        const { turns, isStreaming } = pendingPayload;
+        const payload = pendingPayload;
+        const { turns, isStreaming } = payload;
         pendingPayload = null;
+        lastCommittedPayload = payload;
         lastFlushTimeMs = (window.performance && performance.now) ? performance.now() : Date.now();
 
         const doc = document.documentElement;
@@ -366,6 +394,7 @@
         },
         clear: function () {
           pendingPayload = null;
+          lastCommittedPayload = null;
           if (throttleTimerId !== null) {
             clearTimeout(throttleTimerId);
             throttleTimerId = null;
@@ -374,6 +403,7 @@
           lastRenderedCount = 0;
           userToggledMap.clear();
           container.innerHTML = '';
+          window.scrollTo(0, 0);
         }
       };
     })();

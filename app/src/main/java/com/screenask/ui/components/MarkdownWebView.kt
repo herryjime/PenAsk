@@ -1,17 +1,21 @@
 package com.screenask.ui.components
 
-import android.annotation.SuppressLint
-import android.graphics.Color
 import android.os.SystemClock
 import android.util.Base64
-import android.view.ViewGroup
-import android.webkit.*
+import android.view.View
+import android.webkit.WebView
 import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.runtime.*
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
-import com.screenask.ScreenAskApp
-import com.screenask.overlay.OverlayWindowHelper
 import com.screenask.overlay.StreamRenderThrottlePolicy
 import kotlinx.coroutines.delay
 import kotlinx.serialization.Serializable
@@ -19,6 +23,7 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.nio.charset.StandardCharsets
 
+@Immutable
 @Serializable
 data class ConversationTurnUi(
     val key: String,
@@ -36,19 +41,20 @@ private data class RenderPushSnapshot(
 )
 
 /**
- * 纯离线多轮 Markdown + KaTeX + highlight.js WebView 组件：
- * 使用 ContextThemeWrapper + enableSlowWholeDocumentDraw + blockNetworkLoads，并带去重与长回答节流。
+ * 纯离线多轮 Markdown + KaTeX + 按需 highlight.js WebView 组件：
+ * 从 [AnswerWebViewPool] 借用热 WebView，退出时归还池中而非重建引擎，并支持可见性瞬切保留滚动位置。
  */
-@SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun MarkdownWebView(
+    webViewPool: AnswerWebViewPool,
     turns: List<ConversationTurnUi>,
     isStreaming: Boolean,
     modifier: Modifier = Modifier,
+    visible: Boolean = true,
     fontSizePx: Int = 15,
     darkTheme: Boolean = isSystemInDarkTheme()
 ) {
-    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var pooledEntry by remember { mutableStateOf<PooledAnswerWebView?>(null) }
     var pageReady by remember { mutableStateOf(false) }
     val latestSnapshot by rememberUpdatedState(RenderPushSnapshot(turns, isStreaming, darkTheme, fontSizePx))
     val lastPushedRef = remember { arrayOfNulls<RenderPushSnapshot>(1) }
@@ -57,7 +63,10 @@ fun MarkdownWebView(
     fun pushToJs(wv: WebView, s: RenderPushSnapshot) {
         if (lastPushedRef[0] == s) return
         lastPushedRef[0] = s
-        val b64 = Base64.encodeToString(Json.encodeToString(s.turns).toByteArray(StandardCharsets.UTF_8), Base64.NO_WRAP)
+        val b64 = Base64.encodeToString(
+            Json.encodeToString(s.turns).toByteArray(StandardCharsets.UTF_8),
+            Base64.NO_WRAP
+        )
         wv.evaluateJavascript(
             "if(window.ScreenAskRenderer){window.ScreenAskRenderer.setTheme(${s.darkTheme});window.ScreenAskRenderer.setFontSize(${s.fontSizePx});window.ScreenAskRenderer.updateConversation('$b64',${s.isStreaming});}",
             null
@@ -66,7 +75,7 @@ fun MarkdownWebView(
     }
 
     LaunchedEffect(pageReady, turns, isStreaming, darkTheme, fontSizePx) {
-        val wv = webViewRef ?: return@LaunchedEffect
+        val wv = pooledEntry?.webView ?: return@LaunchedEffect
         val cur = latestSnapshot
         if (!pageReady || lastPushedRef[0] == cur) return@LaunchedEffect
         if (cur.isStreaming) {
@@ -79,40 +88,40 @@ fun MarkdownWebView(
         pushToJs(wv, cur)
     }
 
-    DisposableEffect(Unit) {
+    DisposableEffect(webViewPool) {
         onDispose {
-            lastPushedRef[0] = null; throttlePolicy.reset()
-            webViewRef?.let { wv -> runCatching { wv.stopLoading(); wv.loadUrl("about:blank"); wv.removeAllViews(); wv.destroy() } }
-            webViewRef = null
+            lastPushedRef[0] = null
+            throttlePolicy.reset()
+            pooledEntry?.let { entry ->
+                pooledEntry = null
+                webViewPool.release(entry, clearDom = true)
+            }
         }
     }
 
     AndroidView(
         modifier = modifier,
         factory = { ctx ->
-            ScreenAskApp.ensureWebViewPreparedForLongCapture()
-            WebView(OverlayWindowHelper.createThemedContext(ctx)).apply {
-                layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-                setBackgroundColor(Color.TRANSPARENT)
-                overScrollMode = WebView.OVER_SCROLL_IF_CONTENT_SCROLLS
-                settings.apply {
-                    javaScriptEnabled = true; domStorageEnabled = false; allowFileAccess = true
-                    allowContentAccess = false; blockNetworkLoads = true; cacheMode = WebSettings.LOAD_NO_CACHE
-                    builtInZoomControls = false; displayZoomControls = false; useWideViewPort = false
-                    loadWithOverviewMode = false; textZoom = 100
+            val entry = webViewPool.acquire(ctx)
+            pooledEntry = entry
+            if (entry.isPageReady) {
+                pageReady = true
+                lastPushedRef[0] = null
+                pushToJs(entry.webView, latestSnapshot)
+            } else {
+                entry.onPageReady = {
+                    pageReady = true
+                    lastPushedRef[0] = null
+                    pushToJs(entry.webView, latestSnapshot)
                 }
-                webViewClient = object : WebViewClient() {
-                    override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean =
-                        request?.url?.scheme != "file"
-                    override fun onPageFinished(view: WebView?, url: String?) {
-                        if (url?.startsWith("file:///android_asset/web/render.html") == true) {
-                            pageReady = true; lastPushedRef[0] = null
-                            view?.let { pushToJs(it, latestSnapshot) }
-                        }
-                    }
-                }
-                webViewRef = this
-                loadUrl("file:///android_asset/web/render.html")
+            }
+            entry.webView.visibility = if (visible) View.VISIBLE else View.INVISIBLE
+            entry.webView
+        },
+        update = { webView ->
+            val targetVis = if (visible) View.VISIBLE else View.INVISIBLE
+            if (webView.visibility != targetVis) {
+                webView.visibility = targetVis
             }
         }
     )

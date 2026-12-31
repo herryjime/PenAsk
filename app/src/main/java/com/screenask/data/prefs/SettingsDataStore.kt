@@ -1,10 +1,18 @@
 package com.screenask.data.prefs
 
 import android.content.Context
+import androidx.compose.runtime.Immutable
 import androidx.datastore.core.DataStore
-import androidx.datastore.preferences.core.*
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.floatPreferencesKey
+import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 
 private val Context.screenAskDataStore: DataStore<Preferences> by preferencesDataStore(name = "screenask_settings")
@@ -17,13 +25,19 @@ enum class GeminiThinkingMode(val label: String, val shortLabel: String) {
     AUTO("模型默认（不传思考参数）", "自动");
 
     companion object {
-        fun fromStored(value: String?): GeminiThinkingMode = entries.firstOrNull { it.name == value } ?: BALANCED
+        fun fromStored(value: String?): GeminiThinkingMode =
+            entries.firstOrNull { it.name == value } ?: BALANCED
     }
 }
 
-data class FloatingBallDockPosition(val dockRight: Boolean = true, val yFraction: Float = 0.38f)
+@Immutable
+data class FloatingBallDockPosition(
+    val dockRight: Boolean = true,
+    val yFraction: Float = 0.38f
+)
 
-/** 应用运行时偏好配置快照 */
+/** 应用运行时偏好配置快照（@Immutable 助力 Compose 跳过无效重组） */
+@Immutable
 data class AppSettings(
     val floatingBallEnabled: Boolean = true,
     val ballSizeDp: Int = 46,
@@ -53,29 +67,39 @@ data class AppSettings(
 class SettingsDataStore(context: Context) {
     private val dataStore = context.applicationContext.screenAskDataStore
 
-    val settingsFlow: Flow<AppSettings> = dataStore.data.map { p ->
-        AppSettings(
-            floatingBallEnabled = p[KEY_BALL_ENABLED] ?: true,
-            ballSizeDp = (p[KEY_BALL_SIZE] ?: 46).coerceIn(36, 56),
-            ballAlpha = (p[KEY_BALL_ALPHA] ?: 0.88f).coerceIn(0.30f, 1.0f),
-            autoSemiHide = p[KEY_AUTO_SEMI_HIDE] ?: true,
-            useAccessibilityOverlayForPopup = p[KEY_POPUP_A11Y] ?: false,
-            instantPopupOnCropRelease = p[KEY_INSTANT_POPUP] ?: false,
-            portraitDock = FloatingBallDockPosition(p[KEY_P_RIGHT] ?: true, (p[KEY_P_Y] ?: 0.42f).coerceIn(0.05f, 0.92f)),
-            landscapeDock = FloatingBallDockPosition(p[KEY_L_RIGHT] ?: true, (p[KEY_L_Y] ?: 0.36f).coerceIn(0.05f, 0.92f)),
-            defaultSystemPrompt = p[KEY_SYSTEM_PROMPT]?.takeIf { it.isNotBlank() } ?: AppSettings.DEFAULT_SYSTEM_PROMPT,
-            imageMaxEdgePx = (p[KEY_IMG_MAX_EDGE] ?: 1536).coerceIn(512, 4096),
-            jpegQuality = (p[KEY_JPEG_QUALITY] ?: 80).coerceIn(50, 100),
-            requestTimeoutSec = (p[KEY_TIMEOUT_SEC] ?: 60).coerceIn(15, 180),
-            answerFontSizePx = (p[KEY_FONT_SIZE] ?: 15).coerceIn(12, 22),
-            httpProxy = p[KEY_HTTP_PROXY].orEmpty().trim(),
-            geminiThinkingMode = GeminiThinkingMode.fromStored(p[KEY_GEMINI_MODE]),
-            lastSelectedModelDbId = p[KEY_LAST_MODEL_ID] ?: -1L,
-            lastActiveSessionId = p[KEY_LAST_SESSION_ID] ?: -1L
-        )
-    }
+    val settingsFlow: Flow<AppSettings> = dataStore.data
+        .map { p ->
+            AppSettings(
+                floatingBallEnabled = p[KEY_BALL_ENABLED] ?: true,
+                ballSizeDp = (p[KEY_BALL_SIZE] ?: 46).coerceIn(36, 56),
+                ballAlpha = (p[KEY_BALL_ALPHA] ?: 0.88f).coerceIn(0.30f, 1.0f),
+                autoSemiHide = p[KEY_AUTO_SEMI_HIDE] ?: true,
+                useAccessibilityOverlayForPopup = p[KEY_POPUP_A11Y] ?: false,
+                instantPopupOnCropRelease = p[KEY_INSTANT_POPUP] ?: false,
+                portraitDock = FloatingBallDockPosition(
+                    dockRight = p[KEY_P_RIGHT] ?: true,
+                    yFraction = (p[KEY_P_Y] ?: 0.42f).coerceIn(0.05f, 0.92f)
+                ),
+                landscapeDock = FloatingBallDockPosition(
+                    dockRight = p[KEY_L_RIGHT] ?: true,
+                    yFraction = (p[KEY_L_Y] ?: 0.36f).coerceIn(0.05f, 0.92f)
+                ),
+                defaultSystemPrompt = p[KEY_SYSTEM_PROMPT]?.takeIf { it.isNotBlank() } ?: AppSettings.DEFAULT_SYSTEM_PROMPT,
+                imageMaxEdgePx = (p[KEY_IMG_MAX_EDGE] ?: 1536).coerceIn(512, 4096),
+                jpegQuality = (p[KEY_JPEG_QUALITY] ?: 80).coerceIn(50, 100),
+                requestTimeoutSec = (p[KEY_TIMEOUT_SEC] ?: 60).coerceIn(15, 180),
+                answerFontSizePx = (p[KEY_FONT_SIZE] ?: 15).coerceIn(12, 22),
+                httpProxy = p[KEY_HTTP_PROXY].orEmpty().trim(),
+                geminiThinkingMode = GeminiThinkingMode.fromStored(p[KEY_GEMINI_MODE]),
+                lastSelectedModelDbId = p[KEY_LAST_MODEL_ID] ?: -1L,
+                lastActiveSessionId = p[KEY_LAST_SESSION_ID] ?: -1L
+            )
+        }
+        .distinctUntilChanged()
 
-    private suspend fun <T> put(key: Preferences.Key<T>, value: T) { dataStore.edit { it[key] = value } }
+    private suspend fun <T> put(key: Preferences.Key<T>, value: T) {
+        dataStore.edit { it[key] = value }
+    }
 
     suspend fun setFloatingBallEnabled(enabled: Boolean) = put(KEY_BALL_ENABLED, enabled)
     suspend fun setBallSizeDp(sizeDp: Int) = put(KEY_BALL_SIZE, sizeDp.coerceIn(36, 56))

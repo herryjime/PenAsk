@@ -74,7 +74,8 @@ fun ProvidersScreen(container: AppContainer, modifier: Modifier = Modifier) {
                                         }
                                     }
                                     Text(provider.baseUrl, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    Text("API Key：${repo.maskStoredKey(provider.encryptedApiKey)}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    val maskedKey = remember(provider.encryptedApiKey) { repo.maskStoredKey(provider.encryptedApiKey) }
+                                    Text("API Key：$maskedKey", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                                 Switch(provider.enabled, { scope.launch { repo.toggleProviderEnabled(provider, it) } })
                             }

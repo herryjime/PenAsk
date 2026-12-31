@@ -1,55 +1,113 @@
 package com.screenask.provider
 
-import kotlinx.coroutines.*
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
-import kotlinx.coroutines.flow.*
-import kotlinx.serialization.json.*
-import okhttp3.*
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.Call
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import okio.BufferedSource
 import java.io.IOException
-import java.net.*
+import java.net.ConnectException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * 轻量 SSE 逐行解析与通用 HTTP/JSON 错误映射工具：
- * 使用 callbackFlow + awaitClose 在下游取消瞬间立即 call.cancel() 切断阻塞 socket。
+ * 1. 支持延迟在 Dispatchers.IO 构建请求体（避免大图 Base64 JSON 序列化阻塞主线程）；
+ * 2. 使用 callbackFlow + awaitClose，在用户点击「停止」瞬间立即 call.cancel() 切断阻塞 Socket。
  */
 object SseParser {
-    val lenientJson = Json { ignoreUnknownKeys = true; isLenient = true; explicitNulls = false }
+    val lenientJson = Json {
+        ignoreUnknownKeys = true
+        isLenient = true
+        explicitNulls = false
+    }
 
-    fun streamDataEvents(client: OkHttpClient, request: Request): Flow<String> = callbackFlow {
-        val call: Call = client.newCall(request)
+    fun streamDataEvents(client: OkHttpClient, request: Request): Flow<String> =
+        streamDataEvents(client) { request }
+
+    fun streamDataEvents(client: OkHttpClient, requestFactory: () -> Request): Flow<String> = callbackFlow {
+        val activeCallRef = AtomicReference<Call?>(null)
+        val canceled = AtomicBoolean(false)
         val ioJob = launch(Dispatchers.IO) {
             try {
+                if (canceled.get()) {
+                    close()
+                    return@launch
+                }
+                val call = client.newCall(requestFactory())
+                activeCallRef.set(call)
+                if (canceled.get()) {
+                    call.cancel()
+                    close()
+                    return@launch
+                }
                 call.execute().use { resp ->
-                    if (!resp.isSuccessful) { close(mapHttpError(resp.code, resp.body?.string().orEmpty())); return@launch }
-                    val body = resp.body ?: run { close(LlmException.ApiError(resp.code, "服务端返回空响应体")); return@launch }
+                    if (!resp.isSuccessful) {
+                        close(mapHttpError(resp.code, resp.body?.string().orEmpty()))
+                        return@launch
+                    }
+                    val body = resp.body ?: run {
+                        close(LlmException.ApiError(resp.code, "服务端返回空响应体"))
+                        return@launch
+                    }
                     parseBufferedSource(body.source()) { send(it) }
                 }
                 close()
             } catch (e: CancellationException) {
-                call.cancel(); throw e
+                activeCallRef.get()?.cancel()
+                throw e
             } catch (e: LlmException) {
                 close(e)
             } catch (e: IOException) {
-                if (call.isCanceled()) close() else close(mapIoException(e))
+                if (canceled.get() || activeCallRef.get()?.isCanceled() == true) close() else close(mapIoException(e))
             } catch (e: Exception) {
                 close(e)
             }
         }
-        awaitClose { if (!call.isCanceled()) call.cancel(); ioJob.cancel() }
+        awaitClose {
+            canceled.set(true)
+            val call = activeCallRef.get()
+            if (call != null && !call.isCanceled()) {
+                call.cancel()
+            }
+            ioJob.cancel()
+        }
     }
 
     /** 通用同步 GET JSON 执行器（供 OpenAI 与 Gemini listModels 复用，统一映射网络与 HTTP 异常） */
-    suspend fun executeJsonGet(client: OkHttpClient, request: Request, errorPrefix: String): JsonObject = withContext(Dispatchers.IO) {
+    suspend fun executeJsonGet(
+        client: OkHttpClient,
+        request: Request,
+        errorPrefix: String
+    ): JsonObject = withContext(Dispatchers.IO) {
         try {
             client.newCall(request).execute().use { resp ->
                 val raw = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) throw mapHttpError(resp.code, raw)
                 lenientJson.parseToJsonElement(raw).jsonObject
             }
-        } catch (e: LlmException) { throw e }
-        catch (e: IOException) { throw mapIoException(e) }
-        catch (e: Exception) { throw LlmException.ApiError(-1, "$errorPrefix：${e.localizedMessage}", cause = e) }
+        } catch (e: LlmException) {
+            throw e
+        } catch (e: IOException) {
+            throw mapIoException(e)
+        } catch (e: Exception) {
+            throw LlmException.ApiError(-1, "$errorPrefix：${e.localizedMessage}", cause = e)
+        }
     }
 
     suspend fun parseBufferedSource(source: BufferedSource, onDataEvent: suspend (String) -> Unit) {
@@ -70,7 +128,9 @@ object SseParser {
                 line.startsWith("data:") -> {
                     val value = line.substring(5).removePrefix(" ")
                     val cur = buf.toString().trim()
-                    if (cur.isNotEmpty() && ((cur.startsWith("{") && cur.endsWith("}")) || cur == "[DONE]")) flush()
+                    if (cur.isNotEmpty() && ((cur.startsWith("{") && cur.endsWith("}")) || cur == "[DONE]")) {
+                        flush()
+                    }
                     if (buf.isNotEmpty()) buf.append('\n')
                     buf.append(value)
                 }
@@ -92,9 +152,15 @@ object SseParser {
         is SocketTimeoutException -> {
             val lower = e.message.orEmpty().lowercase()
             if (lower.contains("connect") || lower.contains("failed to connect")) {
-                LlmException.Timeout("连接服务器超时：请检查平板 VPN/代理是否开启并代理了 ScreenAsk，或在首页设置 HTTP 代理 / 更换可直连中转地址", e)
+                LlmException.Timeout(
+                    "连接服务器超时：请检查平板 VPN/代理是否开启并代理了 ScreenAsk，或在首页设置 HTTP 代理 / 更换可直连中转地址",
+                    e
+                )
             } else {
-                LlmException.Timeout("已连上服务器，但等待模型首字输出超时：可在卡片切换为「⚡极速」模式或调大超时时间后重试", e)
+                LlmException.Timeout(
+                    "已连上服务器，但等待模型首字输出超时：可在卡片切换为「⚡极速」模式或调大超时时间后重试",
+                    e
+                )
             }
         }
         is UnknownHostException, is ConnectException ->

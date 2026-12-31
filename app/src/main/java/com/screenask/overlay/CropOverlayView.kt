@@ -125,8 +125,11 @@ class CropOverlayController(
         fun hideActionBar() { if (actionBar.visibility != View.GONE) actionBar.visibility = View.GONE }
 
         private inner class CropCanvasView(context: Context, private var bitmap: Bitmap?, private val physW: Int, private val physH: Int) : View(context) {
-            private val screenLoc = IntArray(2); private val bitmapDest = RectF()
-            private val selectionRect = RectF(); private val preStrokeRect = RectF()
+            private val screenLoc = IntArray(2)
+            private val bitmapDest = RectF()
+            private val selectionRect = RectF()
+            private val preStrokeRect = RectF()
+            private val badgeRect = RectF()
             private var preStrokeHadSelection = false; private var hasSelection = false; private var dragMode = DragMode.NONE
             private var activePointerId = MotionEvent.INVALID_POINTER_ID; private var activeIsStylus = false
             private var anchorX = 0f; private var anchorY = 0f; private var lastX = 0f; private var lastY = 0f
@@ -162,9 +165,15 @@ class CropOverlayController(
                 getLocationOnScreen(screenLoc)
                 bitmapDest.set(-screenLoc[0].toFloat(), -screenLoc[1].toFloat(), physW - screenLoc[0].toFloat(), physH - screenLoc[1].toFloat())
                 canvas.drawBitmap(bmp, null, bitmapDest, null)
-                if (!hasSelection || selectionRect.isEmpty) { canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), scrimPaint); return }
+                if (!hasSelection || selectionRect.isEmpty) {
+                    canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), scrimPaint)
+                    return
+                }
 
-                canvas.save(); canvas.clipOutRect(selectionRect); canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), scrimPaint); canvas.restore()
+                canvas.save()
+                canvas.clipOutRect(selectionRect)
+                canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), scrimPaint)
+                canvas.restore()
                 if (dragMode != DragMode.NONE) {
                     for (i in 1..2) {
                         val vx = selectionRect.left + selectionRect.width() * i / 3f
@@ -176,9 +185,15 @@ class CropOverlayController(
                 canvas.drawRect(selectionRect, borderPaint)
                 val len = min(handleLen, min(selectionRect.width(), selectionRect.height()) / 2.2f)
                 val r = selectionRect
-                listOf(Triple(r.left, r.top, 1f to 1f), Triple(r.right, r.top, -1f to 1f), Triple(r.left, r.bottom, 1f to -1f), Triple(r.right, r.bottom, -1f to -1f))
-                    .forEach { (cx, cy, d) -> canvas.drawLine(cx, cy, cx + d.first * len, cy, handlePaint); canvas.drawLine(cx, cy, cx, cy + d.second * len, handlePaint) }
-                drawDimensionBadge(canvas)
+                canvas.drawLine(r.left, r.top, r.left + len, r.top, handlePaint)
+                canvas.drawLine(r.left, r.top, r.left, r.top + len, handlePaint)
+                canvas.drawLine(r.right, r.top, r.right - len, r.top, handlePaint)
+                canvas.drawLine(r.right, r.top, r.right, r.top + len, handlePaint)
+                canvas.drawLine(r.left, r.bottom, r.left + len, r.bottom, handlePaint)
+                canvas.drawLine(r.left, r.bottom, r.left, r.bottom - len, handlePaint)
+                canvas.drawLine(r.right, r.bottom, r.right - len, r.bottom, handlePaint)
+                canvas.drawLine(r.right, r.bottom, r.right, r.bottom - len, handlePaint)
+                drawDimensionBadge(canvas, bmp)
                 if (showCrosshair && dragMode != DragMode.NONE) {
                     val rad = dp(8f).toFloat()
                     canvas.drawCircle(pointerX, pointerY, rad, stylusPaint)
@@ -187,14 +202,22 @@ class CropOverlayController(
                 }
             }
 
-            private fun drawDimensionBadge(canvas: Canvas) {
-                val px = resolveSelectedBitmapRect() ?: return
-                val label = "${px.width} × ${px.height} px"; val fm = badgeTextPaint.fontMetrics
-                val padH = dp(8f).toFloat(); val padV = dp(4f).toFloat()
-                val boxW = badgeTextPaint.measureText(label) + padH * 2; val boxH = (fm.descent - fm.ascent) + padV * 2
+            private fun drawDimensionBadge(canvas: Canvas, bmp: Bitmap) {
+                val px = BitmapCropper.mapViewRectToBitmapRect(
+                    selectionRect.left, selectionRect.top, selectionRect.right, selectionRect.bottom,
+                    screenLoc[0], screenLoc[1], physW, physH, bmp.width, bmp.height
+                ) ?: return
+                val label = "${px.width} × ${px.height} px"
+                val fm = badgeTextPaint.fontMetrics
+                val padH = dp(8f).toFloat()
+                val padV = dp(4f).toFloat()
+                val boxW = badgeTextPaint.measureText(label) + padH * 2
+                val boxH = (fm.descent - fm.ascent) + padV * 2
                 val left = selectionRect.left.coerceIn(dp(8f).toFloat(), max(dp(8f).toFloat(), width - boxW - dp(8f)))
                 val top = (selectionRect.top - boxH - dp(6f)).let { if (it > topBar.bottom + dp(4f)) it else selectionRect.top + dp(6f) }
-                canvas.drawRoundRect(RectF(left, top, left + boxW, top + boxH), dp(8f).toFloat(), dp(8f).toFloat(), badgeBgPaint)
+                badgeRect.set(left, top, left + boxW, top + boxH)
+                val radius = dp(8f).toFloat()
+                canvas.drawRoundRect(badgeRect, radius, radius, badgeBgPaint)
                 canvas.drawText(label, left + padH, top + padV - fm.ascent, badgeTextPaint)
             }
 
