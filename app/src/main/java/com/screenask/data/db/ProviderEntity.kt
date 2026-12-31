@@ -1,30 +1,17 @@
 package com.screenask.data.db
 
-import androidx.room.Embedded
-import androidx.room.Entity
-import androidx.room.ForeignKey
-import androidx.room.Index
-import androidx.room.PrimaryKey
-import androidx.room.Relation
+import androidx.room.*
 
-/**
- * 支持的大模型接口协议类型
- */
 enum class ApiProtocol(val label: String) {
     OPENAI_COMPATIBLE("OpenAI 兼容"),
     GEMINI_NATIVE("Google Gemini 原生"),
     ANTHROPIC_NATIVE("Anthropic 原生（M2）");
 
     companion object {
-        fun fromStored(value: String): ApiProtocol {
-            return entries.firstOrNull { it.name == value } ?: OPENAI_COMPATIBLE
-        }
+        fun fromStored(value: String): ApiProtocol = entries.firstOrNull { it.name == value } ?: OPENAI_COMPATIBLE
     }
 }
 
-/**
- * 模型供应商配置表（API Key 仅以 Android Keystore AES-GCM 密文落盘）
- */
 @Entity(tableName = "providers")
 data class ProviderEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0L,
@@ -36,23 +23,12 @@ data class ProviderEntity(
     val enabled: Boolean = true,
     val sortOrder: Int = 0
 ) {
-    val apiProtocol: ApiProtocol
-        get() = ApiProtocol.fromStored(protocol)
+    val apiProtocol: ApiProtocol get() = ApiProtocol.fromStored(protocol)
 }
 
-/**
- * 供应商下属模型配置表
- */
 @Entity(
     tableName = "models",
-    foreignKeys = [
-        ForeignKey(
-            entity = ProviderEntity::class,
-            parentColumns = ["id"],
-            childColumns = ["providerId"],
-            onDelete = ForeignKey.CASCADE
-        )
-    ],
+    foreignKeys = [ForeignKey(ProviderEntity::class, ["id"], ["providerId"], onDelete = ForeignKey.CASCADE)],
     indices = [Index(value = ["providerId"])]
 )
 data class ModelEntity(
@@ -68,17 +44,9 @@ data class ModelEntity(
     val sortOrder: Int = 0
 )
 
-/**
- * 供应商及其关联模型聚合视图
- */
 data class ProviderWithModels(
     @Embedded val provider: ProviderEntity,
-    @Relation(
-        parentColumn = "id",
-        entityColumn = "providerId"
-    )
-    val models: List<ModelEntity>
+    @Relation(parentColumn = "id", entityColumn = "providerId") val models: List<ModelEntity>
 ) {
-    val sortedModels: List<ModelEntity>
-        get() = models.sortedWith(compareBy<ModelEntity> { it.sortOrder }.thenBy { it.id })
+    val sortedModels: List<ModelEntity> get() = models.sortedWith(compareBy<ModelEntity> { it.sortOrder }.thenBy { it.id })
 }

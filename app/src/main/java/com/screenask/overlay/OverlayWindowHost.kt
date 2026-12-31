@@ -1,43 +1,34 @@
 package com.screenask.overlay
 
 import android.content.Context
+import android.graphics.Color
+import android.graphics.Insets
+import android.graphics.drawable.GradientDrawable
+import android.os.Build
+import android.util.TypedValue
 import android.view.ContextThemeWrapper
 import android.view.View
+import android.view.WindowInsets
 import android.view.WindowManager
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleOwner
-import androidx.lifecycle.LifecycleRegistry
-import androidx.lifecycle.ViewModelStore
-import androidx.lifecycle.ViewModelStoreOwner
-import androidx.lifecycle.setViewTreeLifecycleOwner
-import androidx.lifecycle.setViewTreeViewModelStoreOwner
-import androidx.savedstate.SavedStateRegistry
-import androidx.savedstate.SavedStateRegistryController
-import androidx.savedstate.SavedStateRegistryOwner
-import androidx.savedstate.setViewTreeSavedStateRegistryOwner
+import androidx.lifecycle.*
+import androidx.savedstate.*
 import com.screenask.R
+import kotlin.math.roundToInt
 
-/**
- * 为挂载在 WindowManager 中的 ComposeView 提供完整的 Lifecycle / SavedState / ViewModelStore 宿主。
- * 窗口销毁时严格推进至 DESTROYED 并清理 ViewModelStore，防止 Compose 协程与状态泄漏。
- */
+/** 为 WindowManager 内的 ComposeView 提供完整的 Lifecycle / SavedState / ViewModelStore 宿主 */
 class OverlayComposeLifecycleOwner : LifecycleOwner, SavedStateRegistryOwner, ViewModelStoreOwner {
-
     private val lifecycleRegistry = LifecycleRegistry(this)
-    private val savedStateRegistryController = SavedStateRegistryController.create(this)
+    private val savedStateController = SavedStateRegistryController.create(this)
     private val store = ViewModelStore()
 
-    override val lifecycle: Lifecycle
-        get() = lifecycleRegistry
-
-    override val savedStateRegistry: SavedStateRegistry
-        get() = savedStateRegistryController.savedStateRegistry
-
-    override val viewModelStore: ViewModelStore
-        get() = store
+    override val lifecycle: Lifecycle get() = lifecycleRegistry
+    override val savedStateRegistry: SavedStateRegistry get() = savedStateController.savedStateRegistry
+    override val viewModelStore: ViewModelStore get() = store
 
     fun attachToView(view: View) {
         view.setViewTreeLifecycleOwner(this)
@@ -46,8 +37,8 @@ class OverlayComposeLifecycleOwner : LifecycleOwner, SavedStateRegistryOwner, Vi
     }
 
     fun onCreate() {
-        savedStateRegistryController.performAttach()
-        savedStateRegistryController.performRestore(null)
+        savedStateController.performAttach()
+        savedStateController.performRestore(null)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
     }
 
@@ -57,62 +48,97 @@ class OverlayComposeLifecycleOwner : LifecycleOwner, SavedStateRegistryOwner, Vi
     }
 
     fun onDestroy() {
-        if (lifecycleRegistry.currentState != Lifecycle.State.DESTROYED) {
-            if (lifecycleRegistry.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
-                lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
-            }
-            if (lifecycleRegistry.currentState.isAtLeast(Lifecycle.State.STARTED)) {
-                lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
-            }
+        val state = lifecycleRegistry.currentState
+        if (state != Lifecycle.State.DESTROYED) {
+            if (state.isAtLeast(Lifecycle.State.RESUMED)) lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
+            if (state.isAtLeast(Lifecycle.State.STARTED)) lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
             lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
         }
         store.clear()
     }
 }
 
-/**
- * 悬浮窗上下文与 ComposeView 构建辅助工具
- */
+/** 悬浮窗通用上下文、WindowManager 挂载、系统栏 Insets 与预测返回键辅助工具 */
 object OverlayWindowHelper {
+    /** 使用 ContextThemeWrapper 包装 Service 上下文，兼容 ComposeView 与悬浮窗 WebView */
+    fun createThemedContext(baseContext: Context): Context =
+        ContextThemeWrapper(baseContext, R.style.Theme_ScreenAsk_Overlay)
 
-    /**
-     * 使用 ContextThemeWrapper 包装 Service 上下文：
-     * 不仅供 ComposeView 正常解析主题属性，也为后续 M1 在悬浮窗中创建 WebView 提供带主题的 Context。
-     */
-    fun createThemedContext(baseContext: Context): Context {
-        return ContextThemeWrapper(baseContext, R.style.Theme_ScreenAsk_Overlay)
-    }
-
-    /**
-     * 构建已绑定独立生命周期宿主的 ComposeView
-     */
     fun createComposeView(
         themedContext: Context,
         lifecycleOwner: OverlayComposeLifecycleOwner,
         content: @Composable () -> Unit
-    ): ComposeView {
-        return ComposeView(themedContext).apply {
-            setViewCompositionStrategy(
-                ViewCompositionStrategy.DisposeOnLifecycleDestroyed(lifecycleOwner)
-            )
-            lifecycleOwner.attachToView(this)
-            setContent(content)
-        }
+    ): ComposeView = ComposeView(themedContext).apply {
+        setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnLifecycleDestroyed(lifecycleOwner))
+        lifecycleOwner.attachToView(this)
+        setContent(content)
     }
 
-    /**
-     * 安全从 WindowManager 移除 View，忽略已分离或窗口失效异常
-     */
     fun safeRemoveView(windowManager: WindowManager, view: View?) {
         if (view == null) return
         try {
-            if (view.isAttachedToWindow) {
-                windowManager.removeViewImmediate(view)
-            }
-        } catch (_: IllegalArgumentException) {
-            // 视图可能已被系统提前回收或移除
+            if (view.isAttachedToWindow) windowManager.removeViewImmediate(view)
         } catch (_: Exception) {
-            // 兜底防崩溃
+        }
+    }
+
+    fun safeUpdateLayout(wm: WindowManager, view: View?, params: WindowManager.LayoutParams?) {
+        if (view == null || params == null || !view.isAttachedToWindow) return
+        try {
+            wm.updateViewLayout(view, params)
+        } catch (_: Exception) {
+        }
+    }
+
+    /** 尝试按首选窗口类型挂载，失败且非无障碍层时自动回退 TYPE_ACCESSIBILITY_OVERLAY */
+    fun addViewWithA11yFallback(
+        wm: WindowManager,
+        view: View,
+        params: WindowManager.LayoutParams
+    ): Result<Int> = try {
+        wm.addView(view, params)
+        Result.success(params.type)
+    } catch (e: Exception) {
+        if (params.type == WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY) {
+            Result.failure(e)
+        } else {
+            params.type = WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+            try {
+                wm.addView(view, params)
+                Result.success(params.type)
+            } catch (fallbackErr: Exception) {
+                Result.failure(fallbackErr)
+            }
+        }
+    }
+
+    fun systemBarInsets(wm: WindowManager): Insets =
+        wm.currentWindowMetrics.windowInsets.getInsetsIgnoringVisibility(WindowInsets.Type.systemBars())
+
+    fun dpToPx(context: Context, dp: Float): Int =
+        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, dp, context.resources.displayMetrics).roundToInt()
+
+    fun roundedBg(fillHex: String, radiusPx: Float, strokePx: Int = 0, strokeHex: String? = null) =
+        GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = radiusPx
+            setColor(Color.parseColor(fillHex))
+            if (strokePx > 0 && strokeHex != null) setStroke(strokePx, Color.parseColor(strokeHex))
+        }
+
+    fun registerBackCallback(view: View, onBack: () -> Unit): OnBackInvokedCallback? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return null
+        val cb = OnBackInvokedCallback { onBack() }
+        view.findOnBackInvokedDispatcher()?.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, cb)
+        return cb
+    }
+
+    fun unregisterBackCallback(view: View, callback: OnBackInvokedCallback?) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && callback != null) {
+            try {
+                view.findOnBackInvokedDispatcher()?.unregisterOnBackInvokedCallback(callback)
+            } catch (_: Exception) {
+            }
         }
     }
 }

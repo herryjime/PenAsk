@@ -2,24 +2,13 @@ package com.screenask.overlay
 
 import android.content.Context
 import android.graphics.PixelFormat
-import android.os.Build
 import android.provider.Settings
-import android.util.TypedValue
-import android.view.Gravity
-import android.view.KeyEvent
-import android.view.MotionEvent
-import android.view.View
-import android.view.WindowInsets
-import android.view.WindowManager
+import android.view.*
 import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
 import android.widget.Toast
 import android.window.OnBackInvokedCallback
-import android.window.OnBackInvokedDispatcher
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
+import androidx.compose.runtime.*
 import androidx.compose.ui.focus.FocusManager
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
@@ -27,10 +16,8 @@ import com.screenask.ui.theme.ScreenAskTheme
 import kotlin.math.roundToInt
 
 /**
- * 悬浮提问卡片的 WindowManager 窗口宿主：
- * - 统一管理 TYPE_APPLICATION_OVERLAY / TYPE_ACCESSIBILITY_OVERLAY 挂载、拖拽位移、右下角缩放与横竖屏适配；
- * - 实现方案 A 点击卡片外部穿透到底层笔记 App、自动释放焦点并收起软键盘；
- * - 实现防卡死返回键与基于 WindowInsetsCompat.Type.ime() 的无抖动软键盘避让。
+ * 悬浮提问卡片 WindowManager 宿主：
+ * 负责浮层挂载/回退、方案 A 点击外部穿透、焦点切换、软键盘避让、拖拽缩放与防卡死返回键。
  */
 internal class AskPopupWindowHost(
     private val serviceContext: Context,
@@ -47,177 +34,99 @@ internal class AskPopupWindowHost(
     private var windowParams: WindowManager.LayoutParams? = null
     private var backInvokedCallback: OnBackInvokedCallback? = null
 
-    private var isWindowFocusable: Boolean = true
-    private var pendingShowImeOnWindowFocus: Boolean = false
-
-    // 软键盘避让状态
-    private var isAdjustedForIme: Boolean = false
-    private var preImeY: Int = 0
-    private var preImeHeight: Int = 0
+    private var isWindowFocusable = true
+    private var pendingShowImeOnWindowFocus = false
+    private var isAdjustedForIme = false
+    private var preImeY = 0
+    private var preImeHeight = 0
 
     var composeFocusManager: FocusManager? = null
-    var isAttached: Boolean = false
-        private set
-    var actualUsingA11yOverlay: Boolean = false
-        private set
-    var isCardFocusedUiState by mutableStateOf(true)
-        private set
+    var isAttached = false; private set
+    var actualUsingA11yOverlay = false; private set
+    var isCardFocusedUiState by mutableStateOf(true); private set
 
     fun attach(content: @Composable () -> Unit) {
         if (isAttached) return
-
         val windowType = resolvePopupWindowType()
-        actualUsingA11yOverlay = (windowType == WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY)
-
         val bounds = windowManager.maximumWindowMetrics.bounds
-        val insets = getSystemBarInsets()
+        val insets = OverlayWindowHelper.systemBarInsets(windowManager)
         val isLandscape = bounds.width() > bounds.height()
 
-        val defaultWidth = if (isLandscape) {
-            dpToPx(470f).coerceAtMost(bounds.width() - dpToPx(32f))
-        } else {
-            dpToPx(410f).coerceAtMost(bounds.width() - dpToPx(24f))
-        }
-        val usableHeight = (bounds.height() - insets.top - insets.bottom).coerceAtLeast(dpToPx(380f))
-        val defaultHeight = minOf(dpToPx(640f), (usableHeight * 0.78f).roundToInt())
-            .coerceAtLeast(dpToPx(340f))
+        val defaultW = dp(if (isLandscape) 470f else 410f).coerceAtMost(bounds.width() - dp(if (isLandscape) 32f else 24f))
+        val usableH = (bounds.height() - insets.top - insets.bottom).coerceAtLeast(dp(380f))
+        val defaultH = minOf(dp(640f), (usableH * 0.78f).roundToInt()).coerceAtLeast(dp(340f))
+        val initX = if (isLandscape) (bounds.width() - defaultW - dp(24f)).coerceAtLeast(dp(12f))
+        else ((bounds.width() - defaultW) / 2).coerceAtLeast(dp(12f))
+        val initY = (insets.top + dp(20f)).coerceAtMost(
+            (bounds.height() - insets.bottom - defaultH - dp(16f)).coerceAtLeast(insets.top + dp(12f))
+        )
 
-        val initialX = if (isLandscape) {
-            (bounds.width() - defaultWidth - dpToPx(24f)).coerceAtLeast(dpToPx(12f))
-        } else {
-            ((bounds.width() - defaultWidth) / 2).coerceAtLeast(dpToPx(12f))
-        }
-        val initialY = (insets.top + dpToPx(20f))
-            .coerceAtMost(
-                (bounds.height() - insets.bottom - defaultHeight - dpToPx(16f))
-                    .coerceAtLeast(insets.top + dpToPx(12f))
-            )
-
-        isWindowFocusable = true
-        isCardFocusedUiState = true
-        isAdjustedForIme = false
-        pendingShowImeOnWindowFocus = false
+        isWindowFocusable = true; isCardFocusedUiState = true
+        isAdjustedForIme = false; pendingShowImeOnWindowFocus = false
 
         val params = WindowManager.LayoutParams(
-            defaultWidth,
-            defaultHeight,
-            windowType,
-            buildWindowFlags(focusable = true),
-            PixelFormat.TRANSLUCENT
+            defaultW, defaultH, windowType, buildWindowFlags(focusable = true), PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.TOP or Gravity.START
-            x = initialX
-            y = initialY
+            gravity = Gravity.TOP or Gravity.START; x = initX; y = initY
             @Suppress("DEPRECATION")
-            softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or
-                WindowManager.LayoutParams.SOFT_INPUT_STATE_UNCHANGED
+            softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or WindowManager.LayoutParams.SOFT_INPUT_STATE_UNCHANGED
         }
         windowParams = params
 
-        val owner = OverlayComposeLifecycleOwner()
-        owner.onCreate()
+        val owner = OverlayComposeLifecycleOwner().apply { onCreate() }
         lifecycleOwner = owner
-
-        val composeView = OverlayWindowHelper.createComposeView(themedContext, owner) {
-            ScreenAskTheme {
-                content()
-            }
-        }
-
+        val composeView = OverlayWindowHelper.createComposeView(themedContext, owner) { ScreenAskTheme { content() } }
         val root = PopupRootFrame(themedContext).apply {
-            isFocusable = true
-            isFocusableInTouchMode = true
-            addView(
-                composeView,
-                FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.MATCH_PARENT,
-                    FrameLayout.LayoutParams.MATCH_PARENT
-                )
-            )
+            isFocusable = true; isFocusableInTouchMode = true
+            addView(composeView, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
         }
         owner.attachToView(root)
         setupImeInsetsListener(root)
         rootFrame = root
 
-        try {
-            windowManager.addView(root, params)
-            owner.onResume()
-            isAttached = true
-            registerPredictiveBackHandler(root)
-        } catch (e: Exception) {
-            if (params.type != WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY) {
-                params.type = WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
-                actualUsingA11yOverlay = true
-                try {
-                    windowManager.addView(root, params)
-                    owner.onResume()
-                    isAttached = true
-                    registerPredictiveBackHandler(root)
-                } catch (_: Exception) {
-                    owner.onDestroy()
-                    lifecycleOwner = null
-                    rootFrame = null
-                    windowParams = null
-                    Toast.makeText(serviceContext, "悬浮窗创建失败，请检查悬浮窗与无障碍权限", Toast.LENGTH_SHORT).show()
-                }
-            } else {
-                owner.onDestroy()
-                lifecycleOwner = null
-                rootFrame = null
-                windowParams = null
-                Toast.makeText(serviceContext, "悬浮窗创建失败：${e.localizedMessage}", Toast.LENGTH_SHORT).show()
+        OverlayWindowHelper.addViewWithA11yFallback(windowManager, root, params).fold(
+            onSuccess = { type ->
+                actualUsingA11yOverlay = (type == WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY)
+                owner.onResume()
+                isAttached = true
+                backInvokedCallback = OverlayWindowHelper.registerBackCallback(root) { onBackPressed() }
+            },
+            onFailure = { err ->
+                owner.onDestroy(); lifecycleOwner = null; rootFrame = null; windowParams = null
+                Toast.makeText(serviceContext, "悬浮窗创建失败：${err.localizedMessage ?: "请检查悬浮窗与无障碍权限"}", Toast.LENGTH_SHORT).show()
             }
-        }
+        )
     }
 
     fun detach() {
         composeFocusManager = null
-        val root = rootFrame
-        if (root != null) {
-            unregisterPredictiveBackHandler(root)
-            ViewCompat.setOnApplyWindowInsetsListener(root, null)
+        rootFrame?.let {
+            OverlayWindowHelper.unregisterBackCallback(it, backInvokedCallback)
+            ViewCompat.setOnApplyWindowInsetsListener(it, null)
         }
-        lifecycleOwner?.onDestroy()
-        lifecycleOwner = null
-        OverlayWindowHelper.safeRemoveView(windowManager, root)
-        rootFrame = null
-        windowParams = null
-        isAttached = false
-        isAdjustedForIme = false
-        pendingShowImeOnWindowFocus = false
+        backInvokedCallback = null
+        lifecycleOwner?.onDestroy(); lifecycleOwner = null
+        OverlayWindowHelper.safeRemoveView(windowManager, rootFrame)
+        rootFrame = null; windowParams = null
+        isAttached = false; isAdjustedForIme = false; pendingShowImeOnWindowFocus = false
     }
 
     fun onConfigurationChanged() {
         if (!isAttached) return
         val params = windowParams ?: return
         val bounds = windowManager.maximumWindowMetrics.bounds
-        val insets = getSystemBarInsets()
-        val maxW = (bounds.width() - dpToPx(24f)).coerceAtLeast(dpToPx(280f))
-        val maxH = ((bounds.height() - insets.top - insets.bottom) * 0.82f).roundToInt()
-            .coerceAtLeast(dpToPx(280f))
-
-        params.width = params.width.coerceIn(dpToPx(320f), maxW)
-        params.height = params.height.coerceIn(dpToPx(280f), maxH)
-        params.x = params.x.coerceIn(
-            dpToPx(8f),
-            (bounds.width() - params.width - dpToPx(8f)).coerceAtLeast(dpToPx(8f))
-        )
-        params.y = params.y.coerceIn(
-            insets.top + dpToPx(8f),
-            (bounds.height() - insets.bottom - params.height - dpToPx(8f))
-                .coerceAtLeast(insets.top + dpToPx(8f))
-        )
+        val insets = OverlayWindowHelper.systemBarInsets(windowManager)
+        params.width = params.width.coerceIn(dp(320f), (bounds.width() - dp(24f)).coerceAtLeast(dp(280f)))
+        params.height = params.height.coerceIn(dp(280f), ((bounds.height() - insets.top - insets.bottom) * 0.82f).roundToInt().coerceAtLeast(dp(280f)))
+        params.x = params.x.coerceIn(dp(8f), (bounds.width() - params.width - dp(8f)).coerceAtLeast(dp(8f)))
+        params.y = params.y.coerceIn(insets.top + dp(8f), (bounds.height() - insets.bottom - params.height - dp(8f)).coerceAtLeast(insets.top + dp(8f)))
         isAdjustedForIme = false
-        safeUpdateLayout()
+        OverlayWindowHelper.safeUpdateLayout(windowManager, rootFrame, params)
     }
 
     fun postOnWindowIfAttached(action: () -> Unit): Boolean {
-        val host = rootFrame
-        if (host != null && host.isAttachedToWindow) {
-            host.post(action)
-            return true
-        }
-        return false
+        val host = rootFrame?.takeIf { it.isAttachedToWindow } ?: return false
+        host.post(action); return true
     }
 
     fun isFocusableNow(): Boolean = isWindowFocusable
@@ -225,10 +134,9 @@ internal class AskPopupWindowHost(
     fun setWindowFocusable(focusable: Boolean) {
         if (isWindowFocusable == focusable) return
         val params = windowParams ?: return
-        isWindowFocusable = focusable
-        isCardFocusedUiState = focusable
+        isWindowFocusable = focusable; isCardFocusedUiState = focusable
         params.flags = buildWindowFlags(focusable)
-        safeUpdateLayout()
+        OverlayWindowHelper.safeUpdateLayout(windowManager, rootFrame, params)
         if (!focusable) {
             pendingShowImeOnWindowFocus = false
             composeFocusManager?.clearFocus(force = true)
@@ -237,24 +145,16 @@ internal class AskPopupWindowHost(
         }
     }
 
-    fun clearFocusAndHideKeyboard() {
-        composeFocusManager?.clearFocus(force = true)
-        hideSoftKeyboard()
-    }
+    fun clearFocusAndHideKeyboard() { composeFocusManager?.clearFocus(force = true); hideSoftKeyboard() }
 
     fun hideSoftKeyboard() {
-        val view = rootFrame ?: return
-        val token = view.windowToken ?: return
+        val token = rootFrame?.windowToken ?: return
         imm.hideSoftInputFromWindow(token, 0)
     }
 
     fun requestSoftKeyboard() {
         val root = rootFrame ?: return
-        if (!isWindowFocusable) {
-            pendingShowImeOnWindowFocus = true
-            setWindowFocusable(true)
-            return
-        }
+        if (!isWindowFocusable) { pendingShowImeOnWindowFocus = true; setWindowFocusable(true); return }
         if (root.hasWindowFocus()) {
             val target = root.findFocus() ?: root
             target.post { imm.showSoftInput(target, InputMethodManager.SHOW_IMPLICIT) }
@@ -266,45 +166,29 @@ internal class AskPopupWindowHost(
     fun dragWindowBy(dx: Float, dy: Float) {
         val params = windowParams ?: return
         val bounds = windowManager.maximumWindowMetrics.bounds
-        val insets = getSystemBarInsets()
-        val margin = dpToPx(8f)
-        val maxX = (bounds.width() - params.width - margin).coerceAtLeast(margin)
-        val minY = insets.top + margin
-        val maxY = (bounds.height() - insets.bottom - dpToPx(64f)).coerceAtLeast(minY)
-
-        params.x = (params.x + dx.roundToInt()).coerceIn(margin, maxX)
-        params.y = (params.y + dy.roundToInt()).coerceIn(minY, maxY)
+        val insets = OverlayWindowHelper.systemBarInsets(windowManager)
+        val margin = dp(8f)
+        params.x = (params.x + dx.roundToInt()).coerceIn(margin, (bounds.width() - params.width - margin).coerceAtLeast(margin))
+        params.y = (params.y + dy.roundToInt()).coerceIn(insets.top + margin, (bounds.height() - insets.bottom - dp(64f)).coerceAtLeast(insets.top + margin))
         if (isAdjustedForIme) preImeY = params.y
-        safeUpdateLayout()
+        OverlayWindowHelper.safeUpdateLayout(windowManager, rootFrame, params)
     }
 
     fun resizeWindowBy(dx: Float, dy: Float) {
         val params = windowParams ?: return
         val bounds = windowManager.maximumWindowMetrics.bounds
-        val insets = getSystemBarInsets()
-        val maxW = (bounds.width() - params.x - dpToPx(8f)).coerceAtLeast(dpToPx(300f))
-        val maxH = (bounds.height() - params.y - insets.bottom - dpToPx(8f)).coerceAtLeast(dpToPx(260f))
-
-        params.width = (params.width + dx.roundToInt()).coerceIn(dpToPx(300f), maxW)
-        params.height = (params.height + dy.roundToInt()).coerceIn(dpToPx(260f), maxH)
+        val insets = OverlayWindowHelper.systemBarInsets(windowManager)
+        params.width = (params.width + dx.roundToInt()).coerceIn(dp(300f), (bounds.width() - params.x - dp(8f)).coerceAtLeast(dp(300f)))
+        params.height = (params.height + dy.roundToInt()).coerceIn(dp(260f), (bounds.height() - params.y - insets.bottom - dp(8f)).coerceAtLeast(dp(260f)))
         if (isAdjustedForIme) preImeHeight = params.height
-        safeUpdateLayout()
+        OverlayWindowHelper.safeUpdateLayout(windowManager, rootFrame, params)
     }
 
     private fun resolvePopupWindowType(): Int {
-        if (useAccessibilityOverlay) {
-            return WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
-        }
-        return if (Settings.canDrawOverlays(serviceContext)) {
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-        } else {
-            Toast.makeText(
-                serviceContext,
-                "未授权悬浮窗权限，已临时使用无障碍浮层；建议开启悬浮窗权限以防遮挡软键盘",
-                Toast.LENGTH_LONG
-            ).show()
-            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
-        }
+        if (useAccessibilityOverlay) return WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+        if (Settings.canDrawOverlays(serviceContext)) return WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        Toast.makeText(serviceContext, "未授权悬浮窗权限，已临时使用无障碍浮层；建议开启悬浮窗权限以防遮挡软键盘", Toast.LENGTH_LONG).show()
+        return WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
     }
 
     private fun buildWindowFlags(focusable: Boolean): Int {
@@ -319,105 +203,35 @@ internal class AskPopupWindowHost(
             val params = windowParams ?: return@setOnApplyWindowInsetsListener insets
             val imeVisible = insets.isVisible(WindowInsetsCompat.Type.ime())
             val imeOverlap = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
-            val statusTop = getSystemBarInsets().top
-
+            val sysInsets = OverlayWindowHelper.systemBarInsets(windowManager)
             if (imeVisible && imeOverlap > 0) {
-                if (!isAdjustedForIme) {
-                    preImeY = params.y
-                    preImeHeight = params.height
-                    isAdjustedForIme = true
-                }
-                val minY = statusTop + dpToPx(8f)
-                val targetY = params.y - imeOverlap - dpToPx(8f)
-                if (targetY >= minY) {
-                    params.y = targetY
-                } else {
-                    val shortage = minY - targetY
-                    params.y = minY
-                    params.height = (params.height - shortage).coerceAtLeast(dpToPx(240f))
-                }
-                safeUpdateLayout()
+                if (!isAdjustedForIme) { preImeY = params.y; preImeHeight = params.height; isAdjustedForIme = true }
+                val minY = sysInsets.top + dp(8f)
+                val targetY = params.y - imeOverlap - dp(8f)
+                if (targetY >= minY) params.y = targetY
+                else { params.y = minY; params.height = (params.height - (minY - targetY)).coerceAtLeast(dp(240f)) }
+                OverlayWindowHelper.safeUpdateLayout(windowManager, rootFrame, params)
             } else if (!imeVisible && isAdjustedForIme) {
                 isAdjustedForIme = false
                 val bounds = windowManager.maximumWindowMetrics.bounds
-                val navBottom = getSystemBarInsets().bottom
-                params.height = preImeHeight.coerceAtMost(bounds.height() - statusTop - navBottom - dpToPx(16f))
-                params.y = preImeY.coerceIn(
-                    statusTop + dpToPx(8f),
-                    (bounds.height() - navBottom - params.height - dpToPx(8f))
-                        .coerceAtLeast(statusTop + dpToPx(8f))
-                )
-                safeUpdateLayout()
+                params.height = preImeHeight.coerceAtMost(bounds.height() - sysInsets.top - sysInsets.bottom - dp(16f))
+                params.y = preImeY.coerceIn(sysInsets.top + dp(8f), (bounds.height() - sysInsets.bottom - params.height - dp(8f)).coerceAtLeast(sysInsets.top + dp(8f)))
+                OverlayWindowHelper.safeUpdateLayout(windowManager, rootFrame, params)
             }
             insets
         }
     }
 
-    private fun registerPredictiveBackHandler(view: View) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val callback = OnBackInvokedCallback { onBackPressed() }
-            backInvokedCallback = callback
-            view.findOnBackInvokedDispatcher()?.registerOnBackInvokedCallback(
-                OnBackInvokedDispatcher.PRIORITY_DEFAULT,
-                callback
-            )
-        }
-    }
-
-    private fun unregisterPredictiveBackHandler(view: View) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            backInvokedCallback?.let { cb ->
-                try {
-                    view.findOnBackInvokedDispatcher()?.unregisterOnBackInvokedCallback(cb)
-                } catch (_: Exception) {
-                }
-            }
-            backInvokedCallback = null
-        }
-    }
-
-    private fun safeUpdateLayout() {
-        val root = rootFrame ?: return
-        val params = windowParams ?: return
-        if (!isAttached || !root.isAttachedToWindow) return
-        try {
-            windowManager.updateViewLayout(root, params)
-        } catch (_: Exception) {
-        }
-    }
-
-    private fun getSystemBarInsets(): android.graphics.Insets {
-        return windowManager.currentWindowMetrics.windowInsets
-            .getInsetsIgnoringVisibility(WindowInsets.Type.systemBars())
-    }
-
-    private fun dpToPx(dp: Float): Int {
-        return TypedValue.applyDimension(
-            TypedValue.COMPLEX_UNIT_DIP,
-            dp,
-            serviceContext.resources.displayMetrics
-        ).roundToInt()
-    }
+    private fun dp(v: Float): Int = OverlayWindowHelper.dpToPx(serviceContext, v)
 
     private inner class PopupRootFrame(context: Context) : FrameLayout(context) {
-
         override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
             when (ev.actionMasked) {
-                MotionEvent.ACTION_OUTSIDE -> {
-                    onOutsideTouch()
-                    setWindowFocusable(false)
-                    return false
-                }
-
-                MotionEvent.ACTION_DOWN -> {
-                    if (!isWindowFocusable) {
-                        setWindowFocusable(true)
-                    }
-                }
+                MotionEvent.ACTION_OUTSIDE -> { onOutsideTouch(); setWindowFocusable(false); return false }
+                MotionEvent.ACTION_DOWN -> if (!isWindowFocusable) setWindowFocusable(true)
             }
             return super.dispatchTouchEvent(ev)
         }
-
         override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
             super.onWindowFocusChanged(hasWindowFocus)
             if (hasWindowFocus && pendingShowImeOnWindowFocus) {
@@ -426,11 +240,8 @@ internal class AskPopupWindowHost(
                 target.post { imm.showSoftInput(target, InputMethodManager.SHOW_IMPLICIT) }
             }
         }
-
         override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-            if (event.keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
-                if (onBackPressed()) return true
-            }
+            if (event.keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP && onBackPressed()) return true
             return super.dispatchKeyEvent(event)
         }
     }
